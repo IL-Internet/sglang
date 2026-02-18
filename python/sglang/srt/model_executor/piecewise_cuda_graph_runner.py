@@ -176,8 +176,6 @@ class PiecewiseCudaGraphRunner:
         )
         self.capture_forward_mode = ForwardMode.EXTEND
         self.capture_hidden_mode = CaptureHiddenMode.NULL
-        # Track memory relocation version for HiCache - graphs captured at version 0
-        self.captured_memory_version: int = 0
 
         # If returning hidden states is enabled, set initial capture hidden mode to full to avoid double-capture on startup
         if model_runner.server_args.enable_return_hidden_states:
@@ -379,10 +377,6 @@ class PiecewiseCudaGraphRunner:
     def can_run(self, forward_batch: ForwardBatch):
         # Disable CUDA graph when hierarchical cache loading is active
         if forward_batch.hicache_consumer_index >= 0:
-            return False
-
-        # Disable when HiCache has relocated memory since graphs were captured
-        if forward_batch.hicache_memory_version != self.captured_memory_version:
             return False
 
         num_tokens = len(forward_batch.input_ids)
@@ -693,7 +687,6 @@ class PiecewiseCudaGraphRunner:
         forward_batch: ForwardBatch,
         **kwargs,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
-        # Log detailed state before piecewise graph replay
         with enable_piecewise_cuda_graph():
             self.model_runner.attn_backend.init_forward_metadata(forward_batch)
             static_forward_batch = self.replay_prepare(forward_batch, **kwargs)
