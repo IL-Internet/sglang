@@ -13,7 +13,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(
-    est_time=400, suite="stage-c-test-8-gpu-h200", disabled="TCP fallback flaky"
+    est_time=560, suite="stage-c-test-8-gpu-h200", disabled="TCP fallback flaky"
 )
 
 
@@ -236,7 +236,6 @@ class TestDisaggregationHybridAttentionGDNDPDecode(PDDisaggregationServerBase):
         self.assertGreater(metrics["accuracy"], 0.93)
 
 
-@unittest.skipIf(is_in_ci(), "Temporarily disable the flaky test.")
 class TestDisaggregationHybridAttentionMamba(PDDisaggregationServerBase):
     @classmethod
     def setUpClass(cls):
