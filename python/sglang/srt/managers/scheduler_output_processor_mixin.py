@@ -910,10 +910,11 @@ class SchedulerOutputProcessorMixin:
         spec_accepted_tokens = []
         spec_acceptance_histogram = []
         retraction_counts = []
-        output_hidden_states = None
+        output_hidden_states = []
         load = self.get_load()
-        routed_experts = None
+        routed_experts = []
         customized_info = {}
+        should_output_reqs = []
 
         time_stats = []
 
@@ -988,6 +989,7 @@ class SchedulerOutputProcessorMixin:
                     req.send_output_token_logprobs_offset
                 )
                 rids.append(req.rid)
+                should_output_reqs.append(req)
                 http_worker_ipcs.append(req.http_worker_ipc)
                 finished_reasons.append(
                     req.finished_reason.to_json() if req.finished_reason else None
@@ -1097,19 +1099,13 @@ class SchedulerOutputProcessorMixin:
                         output_token_ids_logprobs_idx.append([])
 
                 if req.return_hidden_states:
-                    if output_hidden_states is None:
-                        output_hidden_states = []
                     output_hidden_states.append(req.hidden_states)
+                else:
+                    output_hidden_states.append(None)
                 if req.return_routed_experts:
-                    if routed_experts is None:
-                        routed_experts = []
                     routed_experts.append(req.routed_experts)
-
-                if req.customized_info is not None:
-                    for k, v in req.customized_info.items():
-                        if k not in customized_info:
-                            customized_info[k] = []
-                        customized_info[k].append(v[send_token_offset:])
+                else:
+                    routed_experts.append(None)
 
             if (
                 req.finished()
@@ -1119,6 +1115,37 @@ class SchedulerOutputProcessorMixin:
                 req.log_time_stats()
 
         dp_ranks = [self.dp_rank] * len(rids) if rids else None
+
+        output_hidden_states = (
+            None
+            if all(
+                [
+                    req_output_hidden_states is None
+                    for req_output_hidden_states in output_hidden_states
+                ]
+            )
+            else output_hidden_states
+        )
+        routed_experts = (
+            None
+            if all(
+                [req_routed_experts is None for req_routed_experts in routed_experts]
+            )
+            else routed_experts
+        )
+
+        for req in should_output_reqs:
+            if req.customized_info is not None:
+                for k in req.customized_info:
+                    if k not in customized_info:
+                        customized_info[k] = []
+
+        for req in should_output_reqs:
+            for k in customized_info:
+                if req.customized_info is not None:
+                    customized_info[k].append(req.customized_info.get(k))
+                else:
+                    customized_info[k].append(None)
 
         # Send to detokenizer
         if reqs or is_idle_batch:
