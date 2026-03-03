@@ -915,6 +915,7 @@ class SchedulerOutputProcessorMixin:
         routed_experts = []
         customized_info = {}
         should_output_reqs = []
+        should_output_send_token_offsets = []
 
         time_stats = []
 
@@ -990,6 +991,7 @@ class SchedulerOutputProcessorMixin:
                 )
                 rids.append(req.rid)
                 should_output_reqs.append(req)
+                should_output_send_token_offsets.append(send_token_offset)
                 http_worker_ipcs.append(req.http_worker_ipc)
                 finished_reasons.append(
                     req.finished_reason.to_json() if req.finished_reason else None
@@ -1118,20 +1120,11 @@ class SchedulerOutputProcessorMixin:
 
         output_hidden_states = (
             None
-            if all(
-                [
-                    req_output_hidden_states is None
-                    for req_output_hidden_states in output_hidden_states
-                ]
-            )
+            if all(s is None for s in output_hidden_states)
             else output_hidden_states
         )
         routed_experts = (
-            None
-            if all(
-                [req_routed_experts is None for req_routed_experts in routed_experts]
-            )
-            else routed_experts
+            None if all(e is None for e in routed_experts) else routed_experts
         )
 
         for req in should_output_reqs:
@@ -1140,10 +1133,16 @@ class SchedulerOutputProcessorMixin:
                     if k not in customized_info:
                         customized_info[k] = []
 
-        for req in should_output_reqs:
+        for i, req in enumerate(should_output_reqs):
             for k in customized_info:
                 if req.customized_info is not None:
-                    customized_info[k].append(req.customized_info.get(k))
+                    v = req.customized_info.get(k)
+                    if v is not None:
+                        customized_info[k].append(
+                            v[should_output_send_token_offsets[i] :]
+                        )
+                    else:
+                        customized_info[k].append(None)
                 else:
                     customized_info[k].append(None)
 
