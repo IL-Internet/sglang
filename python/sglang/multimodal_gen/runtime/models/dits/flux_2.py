@@ -731,6 +731,7 @@ class Flux2Transformer2DModel(CachableDiT, OffloadableDiTMixin):
         self.out_channels = out_channels or in_channels
         self.inner_dim = num_attention_heads * attention_head_dim
         self.guidance_embeds = guidance_embeds
+        quant_config = config.quant_config
 
         # 1. Sinusoidal positional embedding for RoPE on image and text tokens
         self.rotary_emb = Flux2PosEmbed(theta=rope_theta, axes_dim=axes_dims_rope)
@@ -809,6 +810,7 @@ class Flux2Transformer2DModel(CachableDiT, OffloadableDiTMixin):
             patch_size * patch_size * self.out_channels,
             bias=False,
             gather_output=True,
+            quant_config=quant_config,
         )
 
         self.layer_names = ["transformer_blocks", "single_transformer_blocks"]
