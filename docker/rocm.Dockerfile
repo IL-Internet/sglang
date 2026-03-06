@@ -15,6 +15,7 @@ ARG BASE_IMAGE_942="rocm/sgl-dev:rocm7-vllm-20250904"
 ARG BASE_IMAGE_942_ROCM720="rocm/pytorch:rocm7.2_ubuntu22.04_py3.10_pytorch_release_2.9.1"
 ARG BASE_IMAGE_950="rocm/sgl-dev:rocm7-vllm-20250904"
 ARG BASE_IMAGE_950_ROCM720="rocm/pytorch:rocm7.2_ubuntu22.04_py3.10_pytorch_release_2.9.1"
+ARG BASE_IMAGE_1100="rocm/vllm-dev:nightly_main_20260221"
 
 # This is necessary for scope purpose
 ARG GPU_ARCH=gfx950
@@ -27,6 +28,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
+ENV AITER_PREBUILD_KERNELS="1"
 ENV AITER_COMMIT="v0.1.10.post3"
 
 # ===============================
@@ -47,6 +49,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
+ENV AITER_PREBUILD_KERNELS="1"
 ENV AITER_COMMIT="v0.1.10.post3"
 
 # ===============================
@@ -56,9 +59,20 @@ ENV BUILD_VLLM="0"
 ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
+ENV AITER_PREBUILD_KERNELS="0"
 ENV BUILD_MOONCAKE="1"
 ENV AITER_COMMIT="v0.1.10.post3"
 
+# Base image 1100 and args
+FROM $BASE_IMAGE_1100 AS gfx1100
+ENV BUILD_VLLM="0"
+ENV BUILD_TRITON="0"
+ENV BUILD_LLVM="0"
+ENV BUILD_MOONCAKE="1"
+ENV BUILD_AITER_ALL="1"
+ENV AITER_PREBUILD_KERNELS="0"
+ENV AITER_COMMIT="v0.1.10.post3"
+ENV NO_DEPS_FLAG=""
 # ===============================
 # Chosen arch and args
 FROM ${GPU_ARCH}
@@ -196,9 +210,9 @@ RUN set -eux; \
 RUN cd aiter \
      && echo "[AITER] GPU_ARCH=${GPU_ARCH}" \
      && if [ "$BUILD_AITER_ALL" = "1" ] && [ "$BUILD_LLVM" = "1" ]; then \
-          sh -c "HIP_CLANG_PATH=/sgl-workspace/llvm-project/build/bin/ PREBUILD_KERNELS=1 GPU_ARCHS=$GPU_ARCH_LIST python setup.py develop"; \
+          sh -c "HIP_CLANG_PATH=/sgl-workspace/llvm-project/build/bin/ PREBUILD_KERNELS=$AITER_PREBUILD_KERNELS GPU_ARCHS=$GPU_ARCH_LIST python setup.py develop"; \
         elif [ "$BUILD_AITER_ALL" = "1" ]; then \
-          sh -c "PREBUILD_KERNELS=1 GPU_ARCHS=$GPU_ARCH_LIST python setup.py develop"; \
+          sh -c "PREBUILD_KERNELS=$AITER_PREBUILD_KERNELS GPU_ARCHS=$GPU_ARCH_LIST python setup.py develop"; \
         else \
           sh -c "GPU_ARCHS=$GPU_ARCH_LIST python setup.py develop"; \
         fi \
