@@ -122,6 +122,8 @@ class RMSNorm(MultiPlatformOp):
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if x.numel() == 0:
+            if residual is not None:
+                return x, residual
             return x
         if self.variance_size_override is not None:
             return self.forward_native(x, residual, post_residual_addition)
