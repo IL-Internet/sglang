@@ -297,6 +297,8 @@ class ServerArgs:
     webui_port: int | None = 12312
 
     scheduler_port: int = 5555
+    dynamic_batch_max_size: int = 1
+    dynamic_batch_delay_ms: float = 0.0
 
     output_path: str | None = "outputs/"
     input_save_path: str | None = "inputs/uploads"
@@ -362,6 +364,7 @@ class ServerArgs:
         self._validate_offload()
         self._validate_parallelism()
         self._validate_cfg_parallel()
+        self._validate_dynamic_batching()
 
     def _adjust_save_paths(self):
         """Normalize empty-string save paths to None (disabled)."""
@@ -852,6 +855,18 @@ class ServerArgs:
             help="Port for the scheduler server.",
         )
         parser.add_argument(
+            "--dynamic-batch-max-size",
+            type=int,
+            default=ServerArgs.dynamic_batch_max_size,
+            help="Maximum number of compatible generation requests to merge into one dynamic batch.",
+        )
+        parser.add_argument(
+            "--dynamic-batch-delay-ms",
+            type=float,
+            default=ServerArgs.dynamic_batch_delay_ms,
+            help="Maximum time (in ms) to wait for forming a larger dynamic batch before dispatch.",
+        )
+        parser.add_argument(
             "--host",
             type=str,
             default=ServerArgs.host,
@@ -1230,6 +1245,12 @@ class ServerArgs:
             raise ValueError(
                 "CFG Parallelism is enabled via `--enable-cfg-parallel`, but num_gpus == 1"
             )
+
+    def _validate_dynamic_batching(self):
+        if self.dynamic_batch_max_size < 1:
+            raise ValueError("dynamic_batch_max_size must be >= 1")
+        if self.dynamic_batch_delay_ms < 0:
+            raise ValueError("dynamic_batch_delay_ms must be >= 0")
 
     def _set_default_attention_backend(self) -> None:
         """Configure ROCm defaults when users do not specify an attention backend."""

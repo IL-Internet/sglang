@@ -2,9 +2,13 @@
 
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import dataclasses
 import os
 import pickle
+import time
 from collections import deque
+from copy import deepcopy
+from enum import Enum
 from typing import Any, List
 
 import zmq
@@ -40,6 +44,8 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import GREEN, RESET, init
 logger = init_logger(__name__)
 
 MINIMUM_PICTURE_BASE64_FOR_WARMUP = "data:image/jpg;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAA7EAAAOxAGVKw4bAAAAbUlEQVRYhe3VsQ2AMAxE0Y/lIgNQULD/OqyCMgCihCKSG4yRuKuiNH6JLsoEbMACOGBcua9HOR7Y6w6swBwMy0qLTpkeI77qdEBpBFAHBBDAGH8WrwJKI4AAegUCfAKgEgpQDvh3CR3oQCuav58qlAw73kKCSgAAAABJRU5ErkJggg=="
+
+_MAX_RECV_REQS_PER_POLL = 1024
 
 
 class Scheduler:
@@ -98,8 +104,13 @@ class Scheduler:
             GetWeightsChecksumReqInput: self._handle_get_weights_checksum,
         }
 
-        # FIFO, new reqs are appended
-        self.waiting_queue: deque[tuple[bytes, Req]] = deque()
+        # FIFO queue entries: (identity, request, enqueue_ts_s)
+        self.waiting_queue: deque[tuple[bytes | None, Any, float]] = deque()
+        self._dynamic_batch_max_size = server_args.dynamic_batch_max_size
+        self._dynamic_batch_delay_s = server_args.dynamic_batch_delay_ms / 1000.0
+        self._poller = zmq.Poller()
+        if self.receiver is not None:
+            self._poller.register(self.receiver, zmq.POLLIN)
 
         # whether we've send the necessary warmup reqs
         self.warmed_up = False
@@ -165,7 +176,63 @@ class Scheduler:
                 )
             else:
                 logger.info("Processing warmup req...")
-        return self.worker.execute_forward(reqs)
+
+        if len(reqs) == 1:
+            return self.worker.execute_forward(reqs)
+
+        merged_req = self._try_merge_generation_reqs(reqs)
+        if merged_req is None:
+            return self._execute_generation_sequential(reqs)
+
+        batch_size = len(reqs)
+        try:
+            output_batch = self.worker.execute_forward([merged_req])
+            if output_batch.error:
+                logger.error(
+                    "Dynamic batch execution returned error. Skipping sequential fallback and returning errors: %s",
+                    output_batch.error,
+                )
+                return self._build_dynamic_batch_error_outputs(
+                    reqs=reqs,
+                    error_msg=output_batch.error,
+                )
+
+            split_outputs = self._split_batched_output(output_batch, reqs)
+            if split_outputs is None:
+                logger.error(
+                    "Failed to split dynamic batched output cleanly. Skipping sequential fallback and returning errors."
+                )
+                return self._build_dynamic_batch_error_outputs(
+                    reqs=reqs,
+                    error_msg="Dynamic batching failed: could not split merged output.",
+                )
+
+            logger.info(
+                "Processed dynamic batch of %d request(s) with max_delay=%.2fms",
+                batch_size,
+                self._dynamic_batch_delay_s * 1000.0,
+            )
+            return split_outputs
+        except Exception as e:
+            logger.error(
+                "Dynamic batching failed (%s). Skipping sequential fallback and returning errors.",
+                e,
+                exc_info=True,
+            )
+            return self._build_dynamic_batch_error_outputs(
+                reqs=reqs,
+                error_msg=f"Dynamic batching failed: {e}",
+            )
+
+    def _execute_generation_sequential(self, reqs: List[Req]) -> List[OutputBatch]:
+        return [self.worker.execute_forward([req]) for req in reqs]
+
+    def _build_dynamic_batch_error_outputs(
+        self,
+        reqs: List[Req],
+        error_msg: str,
+    ) -> List[OutputBatch]:
+        return [OutputBatch(error=error_msg) for _ in reqs]
 
     def return_result(
         self,
@@ -179,15 +246,258 @@ class Scheduler:
         if not is_warmup and self.receiver is not None and identity is not None:
             self.receiver.send_multipart([identity, b"", pickle.dumps(output_batch)])
 
-    def get_next_batch_to_run(self) -> list[tuple[bytes, Req]] | None:
-        """pull a req from waiting_queue"""
+    def _freeze_signature_value(self, value: Any):
+        if isinstance(value, (str, int, float, bool, type(None))):
+            return value
+        if isinstance(value, Enum):
+            return value.value
+        if isinstance(value, dict):
+            return {
+                str(k): self._freeze_signature_value(v)
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            }
+        if isinstance(value, (list, tuple)):
+            return tuple(self._freeze_signature_value(v) for v in value)
+        return repr(value)
+
+    def _build_dynamic_batch_signature(self, req: Req) -> tuple[Any, ...] | None:
+        sp = req.sampling_params
+        if sp is None:
+            return None
+
+        try:
+            sp_fields = dataclasses.fields(sp)
+        except Exception:
+            return None
+
+        signature_items: list[tuple[str, Any]] = []
+        for f in sp_fields:
+            if f.metadata.get("batch_sig_exclude", False):
+                continue
+            signature_items.append(
+                (f.name, self._freeze_signature_value(getattr(sp, f.name, None)))
+            )
+
+        if req.extra:
+            diffusers_kwargs = req.extra.get("diffusers_kwargs")
+            if diffusers_kwargs:
+                signature_items.append(
+                    (
+                        "diffusers_kwargs",
+                        self._freeze_signature_value(diffusers_kwargs),
+                    )
+                )
+
+        return tuple(signature_items)
+
+    def _get_cached_signature(self, req: Req) -> tuple[Any, ...] | None:
+        cached = getattr(req, "_dynamic_batch_sig", None)
+        if cached is not None:
+            return cached
+        sig = self._build_dynamic_batch_signature(req)
+        req._dynamic_batch_sig = sig  # type: ignore[attr-defined]
+        return sig
+
+    def _can_dynamic_batch(self, base_req: Req, candidate_req: Req) -> bool:
+        if base_req.is_warmup or candidate_req.is_warmup:
+            return False
+
+        if not isinstance(base_req.prompt, str) or not isinstance(
+            candidate_req.prompt, str
+        ):
+            return False
+
+        if base_req.image_path is not None or candidate_req.image_path is not None:
+            return False
+        if base_req.return_file_paths_only != candidate_req.return_file_paths_only:
+            return False
+
+        base_sig = self._get_cached_signature(base_req)
+        cand_sig = self._get_cached_signature(candidate_req)
+        return base_sig is not None and base_sig == cand_sig
+
+    def _try_merge_generation_reqs(self, reqs: List[Req]) -> Req | None:
+        if len(reqs) <= 1:
+            return reqs[0] if reqs else None
+
+        base_req = reqs[0]
+        for req in reqs[1:]:
+            if not self._can_dynamic_batch(base_req, req):
+                return None
+
+        merged_req = deepcopy(base_req)
+        merged_req.prompt = [req.prompt for req in reqs]
+
+        merged_req.extra = deepcopy(merged_req.extra)
+        merged_req.extra["dynamic_batch_seeds"] = [req.seed for req in reqs]
+        merged_req.return_file_paths_only = base_req.return_file_paths_only
+        if merged_req.return_file_paths_only:
+            dynamic_output_paths: list[str] = []
+            for req in reqs:
+                for output_idx in range(req.num_outputs_per_prompt):
+                    dynamic_output_paths.append(
+                        req.output_file_path(req.num_outputs_per_prompt, output_idx)
+                    )
+            merged_req.extra["dynamic_batch_output_paths"] = dynamic_output_paths
+        merged_req.request_id = f"dynamic_batch::{merged_req.request_id}"
+
+        return merged_req
+
+    @staticmethod
+    def _count_first_dim(value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return len(value)
+
+        shape = getattr(value, "shape", None)
+        if shape is not None:
+            try:
+                if len(shape) > 0:
+                    return int(shape[0])
+            except Exception:
+                return None
+        return None
+
+    def _slice_batched_value(
+        self, value: Any, start: int, end: int, total_items: int
+    ) -> Any:
+        if value is None:
+            return None
+
+        if isinstance(value, (list, tuple)):
+            if len(value) == total_items:
+                sliced = value[start:end]
+                return list(sliced) if isinstance(value, list) else tuple(sliced)
+            return deepcopy(value)
+
+        value_items = self._count_first_dim(value)
+        if value_items == total_items:
+            try:
+                return value[start:end]
+            except Exception:
+                pass
+
+        # Scalar / non-batched metadata
+        return deepcopy(value)
+
+    def _split_batched_output(
+        self, output_batch: OutputBatch, reqs: List[Req]
+    ) -> List[OutputBatch] | None:
+        per_req_counts = [req.num_outputs_per_prompt for req in reqs]
+        total_items = sum(per_req_counts)
+        output_items = self._count_first_dim(output_batch.output)
+        output_path_items = self._count_first_dim(output_batch.output_file_paths)
+
+        if output_items is None and output_path_items is None:
+            logger.warning(
+                "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
+            )
+            return None
+
+        if output_items is not None and output_items != total_items:
+            logger.warning(
+                "Unexpected batched output size: got %s items, expected %s",
+                output_items,
+                total_items,
+            )
+            return None
+        if output_path_items is not None and output_path_items != total_items:
+            logger.warning(
+                "Unexpected batched output_file_paths size: got %s items, expected %s",
+                output_path_items,
+                total_items,
+            )
+            return None
+
+        outputs: list[OutputBatch] = []
+        start = 0
+        for req, req_count in zip(reqs, per_req_counts):
+            end = start + req_count
+            split = OutputBatch(
+                output=self._slice_batched_value(
+                    output_batch.output, start, end, total_items
+                ),
+                audio=self._slice_batched_value(
+                    output_batch.audio, start, end, total_items
+                ),
+                audio_sample_rate=output_batch.audio_sample_rate,
+                trajectory_timesteps=self._slice_batched_value(
+                    output_batch.trajectory_timesteps, start, end, total_items
+                ),
+                trajectory_latents=self._slice_batched_value(
+                    output_batch.trajectory_latents, start, end, total_items
+                ),
+                trajectory_decoded=self._slice_batched_value(
+                    output_batch.trajectory_decoded, start, end, total_items
+                ),
+                error=output_batch.error,
+                output_file_paths=self._slice_batched_value(
+                    output_batch.output_file_paths, start, end, total_items
+                ),
+                metrics=deepcopy(output_batch.metrics),
+                noise_pred=self._slice_batched_value(
+                    output_batch.noise_pred, start, end, total_items
+                ),
+                peak_memory_mb=output_batch.peak_memory_mb,
+            )
+            if split.metrics is not None:
+                split.metrics.request_id = req.request_id
+            outputs.append(split)
+            start = end
+
+        return outputs
+
+    def _dynamic_batching_enabled(self) -> bool:
+        return self._dynamic_batch_max_size > 1
+
+    def get_next_batch_to_run(self) -> list[tuple[bytes | None, Any]] | None:
+        """Pull one request or one dynamic batch from waiting_queue."""
         if not self.waiting_queue:
             return None
 
-        # pop the first (earliest)
-        item = self.waiting_queue.popleft()
+        if not self._dynamic_batching_enabled():
+            identity, req, _ = self.waiting_queue.popleft()
+            return [(identity, req)]
 
-        return [item]
+        identity, req, enqueue_time = self.waiting_queue[0]
+        if not isinstance(req, Req):
+            identity, req, _ = self.waiting_queue.popleft()
+            return [(identity, req)]
+
+        # If the head request itself is not eligible for dynamic batching
+        # (e.g., image-conditioned i2i request), dispatch it immediately.
+        if not self._can_dynamic_batch(req, req):
+            identity, req, _ = self.waiting_queue.popleft()
+            return [(identity, req)]
+
+        compatible_indices: list[int] = [0]
+        for idx in range(1, len(self.waiting_queue)):
+            if len(compatible_indices) >= self._dynamic_batch_max_size:
+                break
+            _identity, candidate_req, _enqueue_time = self.waiting_queue[idx]
+            if isinstance(candidate_req, Req) and self._can_dynamic_batch(
+                req, candidate_req
+            ):
+                compatible_indices.append(idx)
+
+        batch_len = len(compatible_indices)
+
+        oldest_wait_s = time.monotonic() - enqueue_time
+
+        should_wait_for_more = (
+            batch_len < self._dynamic_batch_max_size
+            and oldest_wait_s < self._dynamic_batch_delay_s
+        )
+        if should_wait_for_more:
+            return None
+
+        batch_items: list[tuple[bytes | None, Any]] = [None] * batch_len
+        for pos, idx in enumerate(reversed(compatible_indices)):
+            item_identity, item_req, _ = self.waiting_queue[idx]
+            batch_items[batch_len - 1 - pos] = (item_identity, item_req)
+            del self.waiting_queue[idx]
+        return batch_items
 
     def prepare_server_warmup_reqs(self):
         if (
@@ -233,7 +543,7 @@ class Scheduler:
                         prompt="",
                     )
                 req.set_as_warmup(self.server_args.warmup_steps)
-                self.waiting_queue.append((None, req))
+                self.waiting_queue.append((None, req, time.monotonic()))
             # if server is warmed-up, set this flag to avoid req-based warmup
             self.warmed_up = True
 
@@ -265,26 +575,20 @@ class Scheduler:
         """
         if self.receiver is not None:
             try:
-                try:
-                    # Accept valid REQ envelopes only, ignore malformed/probe frames.
-                    parts = self.receiver.recv_multipart(zmq.NOBLOCK)
-                    identity, payload = parts[0], parts[-1]
+                recv_reqs: list[tuple[bytes, Any]] = []
+                while len(recv_reqs) < _MAX_RECV_REQS_PER_POLL:
+                    try:
+                        identity, _, payload = self.receiver.recv_multipart(zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
 
-                    # Ignore malformed probes or non-pickle data
-                    recv_reqs = pickle.loads(payload) if len(parts) > 2 else []
-                except (zmq.Again, pickle.UnpicklingError, IndexError, EOFError):
-                    recv_reqs = []
+                    reqs = pickle.loads(payload)
+                    if not isinstance(reqs, list):
+                        reqs = [reqs]
+                    recv_reqs.extend((identity, req) for req in reqs)
             except zmq.ZMQError:
                 # re-raise or handle appropriately to let the outer loop continue
                 raise
-
-            if recv_reqs:
-                # Ensure recv_reqs is a list
-                if not isinstance(recv_reqs, list):
-                    recv_reqs = [recv_reqs]
-
-                # Pack with identity for rank 0
-                recv_reqs = [(identity, req) for req in recv_reqs]
         else:
             recv_reqs = None
 
@@ -332,7 +636,10 @@ class Scheduler:
             try:
                 new_reqs = self.recv_reqs()
                 new_reqs = self.process_received_reqs_with_req_based_warmup(new_reqs)
-                self.waiting_queue.extend(new_reqs)
+                now = time.monotonic()
+                self.waiting_queue.extend(
+                    [(identity, req, now) for identity, req in new_reqs]
+                )
                 # Reset error count on success
                 self._consecutive_error_count = 0
             except Exception as e:
@@ -356,18 +663,27 @@ class Scheduler:
             # 2: execute, make sure a reply is always sent
             items = self.get_next_batch_to_run()
             if not items:
+                if self.waiting_queue and self._dynamic_batching_enabled():
+                    oldest_ts = self.waiting_queue[0][2]
+                    elapsed_ms = (time.monotonic() - oldest_ts) * 1000.0
+                    remaining_ms = max(
+                        0, self._dynamic_batch_delay_s * 1000.0 - elapsed_ms
+                    )
+                    if remaining_ms > 0 and self.receiver is not None:
+                        self._poller.poll(timeout=remaining_ms)
+                    elif remaining_ms > 0:
+                        time.sleep(remaining_ms / 1000.0)
                 continue
 
-            identities = [item[0] for item in items]
             reqs = [item[1] for item in items]
 
             try:
                 processed_req = reqs[0]
                 handler = self.request_handlers.get(type(processed_req))
                 if handler:
-                    output_batch = handler(reqs)
+                    handler_result = handler(reqs)
                 else:
-                    output_batch = OutputBatch(
+                    handler_result = OutputBatch(
                         error=f"Unknown request type: {type(processed_req)}"
                     )
             except Exception as e:
@@ -376,40 +692,70 @@ class Scheduler:
                     exc_info=True,
                 )
                 # Determine appropriate error response format
-                output_batch = (
+                handler_result = (
                     OutputBatch(error=str(e))
                     if reqs and isinstance(reqs[0], Req)
                     else OutputBatch(error=str(e))
                 )
 
+            if isinstance(handler_result, list):
+                output_batches = handler_result
+            else:
+                output_batches = [handler_result]
+
+            if len(output_batches) != len(items):
+                logger.error(
+                    "Handler returned %d output(s) for %d request(s). Returning error for unmatched requests.",
+                    len(output_batches),
+                    len(items),
+                )
+                output_batches = [
+                    OutputBatch(
+                        error=(
+                            f"Internal scheduler error: expected {len(items)} outputs, "
+                            f"got {len(output_batches)}."
+                        )
+                    )
+                    for _ in items
+                ]
+
             # 3. return results
             try:
-                # log warmup info
-                is_warmup = (
-                    processed_req.is_warmup if isinstance(processed_req, Req) else False
-                )
-                if is_warmup:
-                    if output_batch.error is None:
-                        if self._warmup_total > 0:
-                            logger.info(
-                                f"Warmup req ({self._warmup_processed}/{self._warmup_total}) processed in {GREEN}%.2f{RESET} seconds",
-                                output_batch.metrics.total_duration_s,
+                for (identity, processed_req), output_batch in zip(
+                    items, output_batches, strict=True
+                ):
+                    # log warmup info
+                    is_warmup = (
+                        processed_req.is_warmup
+                        if isinstance(processed_req, Req)
+                        else False
+                    )
+                    if is_warmup:
+                        if output_batch.error is None:
+                            total_duration_s = (
+                                output_batch.metrics.total_duration_s
+                                if output_batch.metrics is not None
+                                else 0.0
                             )
+                            if self._warmup_total > 0:
+                                logger.info(
+                                    f"Warmup req ({self._warmup_processed}/{self._warmup_total}) processed in {GREEN}%.2f{RESET} seconds",
+                                    total_duration_s,
+                                )
+                            else:
+                                logger.info(
+                                    f"Warmup req processed in {GREEN}%.2f{RESET} seconds",
+                                    total_duration_s,
+                                )
                         else:
-                            logger.info(
-                                f"Warmup req processed in {GREEN}%.2f{RESET} seconds",
-                                output_batch.metrics.total_duration_s,
-                            )
-                    else:
-                        if self._warmup_total > 0:
-                            logger.info(
-                                f"Warmup req ({self._warmup_processed}/{self._warmup_total}) processing failed"
-                            )
-                        else:
-                            logger.info(f"Warmup req processing failed")
+                            if self._warmup_total > 0:
+                                logger.info(
+                                    f"Warmup req ({self._warmup_processed}/{self._warmup_total}) processing failed"
+                                )
+                            else:
+                                logger.info(f"Warmup req processing failed")
 
-                # TODO: Support sending back to multiple identities if batched
-                self.return_result(output_batch, identities[0], is_warmup=is_warmup)
+                    self.return_result(output_batch, identity, is_warmup=is_warmup)
             except zmq.ZMQError as e:
                 # Reply failed; log and keep loop alive to accept future requests
                 logger.error(f"ZMQ error sending reply: {e}")
