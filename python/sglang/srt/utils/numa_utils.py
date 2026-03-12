@@ -18,7 +18,9 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def configure_subprocess(server_args: ServerArgs, gpu_id: int):
+def configure_subprocess(
+    server_args: ServerArgs, gpu_id: int, *, manual_numa_index: int | None = None
+):
     if not envs.SGLANG_NUMA_BIND_V2.get():
         logger.info(
             "%s=0 is ignored during the NUMA binding transition; using the unified binder",
@@ -29,6 +31,7 @@ def configure_subprocess(server_args: ServerArgs, gpu_id: int):
         plan = resolve_gpu_numa_binding_plan(
             server_args,
             gpu_id,
+            manual_numa_index=manual_numa_index,
             source="subprocess",
             explicit_cpu_affinity=get_bool_env_var("SGLANG_SET_CPU_AFFINITY"),
         )
@@ -139,7 +142,7 @@ def _create_numactl_executable(numactl_args):
     quoted_numactl_args = " ".join(shlex.quote(arg) for arg in numactl_args)
     script = (
         "#!/bin/sh\n"
-        f"exec numactl {quoted_numactl_args} {shlex.quote(old_executable)} \"$@\""
+        f'exec numactl {quoted_numactl_args} {shlex.quote(old_executable)} "$@"'
     )
     path = Path(
         f"/tmp/sglang_temp_file_{time.time()}_{random.randrange(0, 10000000)}.sh"

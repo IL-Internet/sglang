@@ -6,6 +6,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils.common import (
     GpuNumaBindingPlan,
     _apply_cpu_affinity,
+    maybe_reindex_device_id,
     parse_nvidia_smi_topology,
     resolve_gpu_numa_binding_plan,
 )
@@ -54,6 +55,7 @@ class TestNumaBinding(unittest.TestCase):
             plan = resolve_gpu_numa_binding_plan(
                 server_args,
                 0,
+                manual_numa_index=0,
                 source="scheduler",
             )
 
@@ -62,6 +64,40 @@ class TestNumaBinding(unittest.TestCase):
         self.assertEqual(plan.cpu_candidates, (4, 5, 6))
         self.assertTrue(plan.should_bind_cpu)
         self.assertTrue(plan.should_bind_memory)
+
+    @patch("sglang.srt.utils.common.is_cuda_alike", return_value=True)
+    @patch("sglang.srt.utils.common.get_gpu_topology_binding")
+    @patch("sglang.srt.utils.common.get_physical_cpus_by_numa")
+    def test_manual_numa_node_uses_subprocess_index_when_device_is_reindexed(
+        self,
+        mock_get_physical_cpus_by_numa,
+        mock_get_gpu_topology_binding,
+        _mock_is_cuda_alike,
+    ):
+        mock_get_physical_cpus_by_numa.return_value = {0: {0, 1}, 1: {2, 3}}
+        mock_get_gpu_topology_binding.return_value = SimpleNamespace(
+            cpu_affinity_raw="2-3",
+            numa_affinity_raw="1",
+            gpu_numa_id_raw="N/A",
+        )
+        server_args = SimpleNamespace(
+            numa_node=[0, 1],
+            disable_hicache_numa_detect=False,
+        )
+
+        with envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.override(True):
+            with maybe_reindex_device_id(1) as gpu_id:
+                plan = resolve_gpu_numa_binding_plan(
+                    server_args,
+                    gpu_id,
+                    manual_numa_index=1,
+                    source="scheduler",
+                )
+
+        self.assertEqual(plan.logical_gpu_id, 0)
+        self.assertEqual(plan.physical_gpu_id, 1)
+        self.assertEqual(plan.target_numa_node, 1)
+        self.assertEqual(plan.cpu_candidates, (2, 3))
 
     def test_hicache_disable_overrides_automatic_binding(self):
         server_args = SimpleNamespace(

@@ -3777,6 +3777,7 @@ def resolve_gpu_numa_binding_plan(
     server_args: Optional["ServerArgs"],
     gpu_id: int,
     *,
+    manual_numa_index: Optional[int] = None,
     source: str,
     explicit_cpu_affinity: bool = False,
     for_hicache: bool = False,
@@ -3785,7 +3786,10 @@ def resolve_gpu_numa_binding_plan(
     physical_gpu_id = get_physical_device_id(logical_gpu_id)
 
     if server_args is not None and server_args.numa_node is not None:
-        target_numa_node = server_args.numa_node[logical_gpu_id]
+        manual_numa_index = (
+            logical_gpu_id if manual_numa_index is None else manual_numa_index
+        )
+        target_numa_node = server_args.numa_node[manual_numa_index]
         cpu_candidates = tuple(
             sorted(
                 get_physical_cpus_by_numa(include_cgroup_limit=False).get(
