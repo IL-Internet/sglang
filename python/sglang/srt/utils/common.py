@@ -4497,7 +4497,8 @@ def bind_to_closest_numa_node_cuda(server_args: Optional["ServerArgs"] = None):
     """
     Bind the current process to the NUMA node closest to the active CUDA device.
 
-    Uses `numa` library calls via ctypes to set the CPU affinity of the process.
+    Reuses the unified GPU NUMA binder so HiCache follows the same precedence and
+    environment-variable behavior as subprocess startup.
     """
     if nvgpu_available():
         maybe_apply_gpu_numa_binding(

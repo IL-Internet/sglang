@@ -203,7 +203,6 @@ from sglang.srt.utils import (
     get_int_env_var,
     is_mps,
     kill_itself_when_parent_died,
-    maybe_apply_gpu_numa_binding,
     point_to_point_pyobj,
     require_mlp_sync,
     set_random_seed,
@@ -3388,13 +3387,6 @@ def run_scheduler_process(
 
     kill_itself_when_parent_died()
     parent_process = psutil.Process().parent()
-
-    maybe_apply_gpu_numa_binding(
-        server_args,
-        gpu_id,
-        source="scheduler",
-        explicit_cpu_affinity=get_bool_env_var("SGLANG_SET_CPU_AFFINITY"),
-    )
 
     # Set up tracing
     if server_args.enable_trace:
