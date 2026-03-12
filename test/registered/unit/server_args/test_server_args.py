@@ -48,6 +48,33 @@ class TestLoadBalanceMethod(unittest.TestCase):
         self.assertEqual(server_args.load_balance_method, "round_robin")
 
 
+class TestDeprecatedNumaArgs(unittest.TestCase):
+    @patch("sglang.srt.server_args.logger.warning")
+    def test_numa_node_logs_deprecated_warning(self, mock_warning):
+        server_args = ServerArgs(model_path="dummy", numa_node=[0])
+
+        server_args._handle_deprecated_args()
+
+        warning_messages = [call.args[0] for call in mock_warning.call_args_list]
+        self.assertTrue(
+            any("--numa-node is deprecated" in msg for msg in warning_messages)
+        )
+
+    @patch("sglang.srt.server_args.logger.warning")
+    def test_disable_hicache_numa_detect_logs_deprecated_warning(self, mock_warning):
+        server_args = ServerArgs(model_path="dummy", disable_hicache_numa_detect=True)
+
+        server_args._handle_deprecated_args()
+
+        warning_messages = [call.args[0] for call in mock_warning.call_args_list]
+        self.assertTrue(
+            any(
+                "--disable-hicache-numa-detect is deprecated" in msg
+                for msg in warning_messages
+            )
+        )
+
+
 class TestPortArgs(unittest.TestCase):
     @patch("sglang.srt.server_args.get_free_port")
     @patch("sglang.srt.server_args.tempfile.NamedTemporaryFile")

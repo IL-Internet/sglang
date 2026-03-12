@@ -10,7 +10,7 @@ from collections import OrderedDict, defaultdict
 
 import torch
 
-from sglang.srt.utils import is_hip, is_musa, is_npu
+from sglang.srt.utils import is_hip, is_musa, is_npu, run_nvidia_smi_topo_m
 
 
 def is_cuda_v2():
@@ -216,19 +216,8 @@ class GPUEnv(BaseEnv):
         Get GPU topology information.
         """
         try:
-            result = subprocess.run(
-                ["nvidia-smi", "topo", "-m"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
-            return {
-                "NVIDIA Topology": (
-                    "\n" + result.stdout if result.returncode == 0 else None
-                )
-            }
-        except subprocess.SubprocessError:
+            return {"NVIDIA Topology": "\n" + run_nvidia_smi_topo_m()}
+        except (subprocess.SubprocessError, FileNotFoundError, ValueError):
             return {}
 
 

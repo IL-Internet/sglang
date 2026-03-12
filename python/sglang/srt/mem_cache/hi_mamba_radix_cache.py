@@ -62,8 +62,7 @@ class HiMambaRadixCache(MambaRadixCache):
                     "switching to page first direct layout"
                 )
 
-        if not server_args.disable_hicache_numa_detect:
-            bind_to_closest_numa_node_cuda()
+        bind_to_closest_numa_node_cuda(server_args)
 
         self.page_size = params.page_size
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
