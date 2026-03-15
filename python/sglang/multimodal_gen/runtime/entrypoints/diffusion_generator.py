@@ -24,6 +24,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    CheckWeightsReq,
     MergeLoraWeightsReq,
     SetLoraReq,
     UnmergeLoraWeightsReq,
@@ -367,6 +368,21 @@ class DiffGenerator:
             req, "Successfully merged LoRA weights", "Failed to merge LoRA weights"
         )
         self._is_lora_merged = True
+
+    def check_weights(self, action: str) -> None:
+        response = sync_scheduler_client.forward(CheckWeightsReq(action=action))
+        if isinstance(response, dict) and response.get("success"):
+            logger.info("Successfully completed weight check action: %s", action)
+            return
+
+        error_msg = (
+            response.get("message", "Unknown error")
+            if isinstance(response, dict)
+            else "Unknown response format"
+        )
+        raise RuntimeError(
+            f"Failed to complete weight check action {action}: {error_msg}"
+        )
 
     def _ensure_lora_state(
         self,

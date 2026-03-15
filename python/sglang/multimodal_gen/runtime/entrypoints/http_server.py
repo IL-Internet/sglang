@@ -2,10 +2,13 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from http import HTTPStatus
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, Body, FastAPI
+from fastapi.responses import ORJSONResponse
 
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_api
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import CheckWeightsReq
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, prepare_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import configure_logger
 
@@ -45,6 +48,19 @@ async def health():
 async def health_generate():
     # TODO : health generate endpoint
     return {"status": "ok"}
+
+
+@health_router.post("/weights_checker")
+async def check_weights(action: str = Body(..., embed=True)):
+    from sglang.multimodal_gen.runtime.scheduler_client import scheduler_client
+
+    response = await scheduler_client.forward(CheckWeightsReq(action=action))
+    success = bool(response.get("success"))
+    message = response.get("message", "")
+    return ORJSONResponse(
+        {"success": success, "message": message},
+        status_code=HTTPStatus.OK if success else HTTPStatus.BAD_REQUEST,
+    )
 
 
 def create_app(server_args: ServerArgs):

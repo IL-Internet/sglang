@@ -6,6 +6,7 @@ from typing import Any, List
 import zmq
 
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    CheckWeightsReq,
     MergeLoraWeightsReq,
     SetLoraReq,
     UnmergeLoraWeightsReq,
@@ -72,6 +73,7 @@ class Scheduler:
             SetLoraReq: self._handle_set_lora,
             MergeLoraWeightsReq: self._handle_merge_lora,
             UnmergeLoraWeightsReq: self._handle_unmerge_lora,
+            CheckWeightsReq: self._handle_check_weights,
             Req: self._handle_generation,
         }
 
@@ -88,6 +90,10 @@ class Scheduler:
     def _handle_unmerge_lora(self, _reqs: List[Any]):
         self.worker.unmerge_lora_weights()
         return {"status": "ok"}
+
+    def _handle_check_weights(self, reqs: List[Any]):
+        req = reqs[0]
+        return self.worker.check_weights(req.action)
 
     def _handle_generation(self, reqs: List[Req]):
         return self.worker.execute_forward(reqs)

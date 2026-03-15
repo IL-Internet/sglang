@@ -30,6 +30,7 @@ from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     verify_model_config_and_directory,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.weight_checker import WeightChecker
 
 logger = init_logger(__name__)
 
@@ -93,6 +94,7 @@ class ComposedPipelineBase(ABC):
         # Load modules directly in initialization
         logger.info("Loading pipeline modules...")
         self.modules = self.load_modules(server_args, loaded_modules)
+        self._weight_checker = WeightChecker(self)
 
     def build_executor(self, server_args: ServerArgs):
         # TODO
@@ -155,6 +157,9 @@ class ComposedPipelineBase(ABC):
 
     def add_module(self, module_name: str, module: Any):
         self.modules[module_name] = module
+
+    def check_weights(self, action: str) -> None:
+        self._weight_checker.handle(action=action)
 
     def _load_config(self) -> dict[str, Any]:
         model_path = maybe_download_model(self.model_path)

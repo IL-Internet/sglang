@@ -142,6 +142,16 @@ class GPUWorker:
         assert self.pipeline is not None
         self.pipeline.unmerge_lora_weights()
 
+    def check_weights(self, action: str) -> dict:
+        assert self.pipeline is not None
+        self.pipeline.post_init()
+
+        try:
+            self.pipeline.check_weights(action)
+            return {"success": True, "message": "Success."}
+        except Exception as e:
+            return {"success": False, "message": str(e)}
+
 
 def run_scheduler_process(
     local_rank: int,

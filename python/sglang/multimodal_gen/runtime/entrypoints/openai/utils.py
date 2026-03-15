@@ -37,6 +37,11 @@ class UnmergeLoraWeightsReq:
     pass
 
 
+@dataclasses.dataclass
+class CheckWeightsReq:
+    action: str
+
+
 def post_process_sample(
     sample: torch.Tensor,
     data_type: DataType,
