@@ -35,7 +35,8 @@ class WeightChecker:
 
     def _snapshot(self) -> None:
         named_tensors = [
-            (name, tensor.detach().cpu().clone()) for name, tensor in self._model_state()
+            (name, tensor.detach().cpu().clone())
+            for name, tensor in self._model_state()
         ]
         self._snapshot_tensors = dict(named_tensors)
         if len(self._snapshot_tensors) != len(named_tensors):
@@ -55,7 +56,9 @@ class WeightChecker:
 
         _check_tensors(
             expect_tensors=self._snapshot_tensors.items(),
-            actual_tensors=((name, tensor.detach()) for name, tensor in self._model_state()),
+            actual_tensors=(
+                (name, tensor.detach()) for name, tensor in self._model_state()
+            ),
         )
 
     def _model_state(self) -> Iterable[tuple[str, torch.Tensor]]:
@@ -96,7 +99,9 @@ def _check_tensors(
         expect_tensors, actual_tensors, strict=True
     ):
         if expect_name != actual_name:
-            raise ValueError(f"Tensor name mismatch: expected={expect_name} actual={actual_name}")
+            raise ValueError(
+                f"Tensor name mismatch: expected={expect_name} actual={actual_name}"
+            )
         if expect.shape != actual.shape:
             raise ValueError(
                 f"Shape mismatch for {expect_name}: expected={tuple(expect.shape)} actual={tuple(actual.shape)}"
@@ -122,14 +127,15 @@ def _check_tensors(
         raise ValueError(
             "weight mismatch detected for "
             f"{len(error_messages)}/{len(expect_tensors)} tensors "
-            f"(matched={matched_count}).\n"
-            + "\n".join(error_messages)
+            f"(matched={matched_count}).\n" + "\n".join(error_messages)
         )
 
 
 def _random_like(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.dtype.is_floating_point:
-        return torch.rand(tensor.shape, device=tensor.device, dtype=torch.float32).to(tensor.dtype)
+        return torch.rand(tensor.shape, device=tensor.device, dtype=torch.float32).to(
+            tensor.dtype
+        )
 
     if tensor.dtype == torch.bool:
         return torch.rand(tensor.shape, device=tensor.device) > 0.5

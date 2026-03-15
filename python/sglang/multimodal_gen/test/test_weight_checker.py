@@ -57,7 +57,9 @@ class TestWeightChecker(unittest.TestCase):
             self.checker.handle("compare")
 
     def test_compare_requires_snapshot(self):
-        with self.assertRaisesRegex(ValueError, "snapshot must be called before compare"):
+        with self.assertRaisesRegex(
+            ValueError, "snapshot must be called before compare"
+        ):
             self.checker.handle("compare")
 
     def test_unsupported_action_raises(self):

@@ -61,7 +61,9 @@ class TestHttpWeightCheckerQwenMultiGpu(unittest.TestCase):
         try:
             snapshot_path = snapshot_download("Qwen/Qwen-Image", local_files_only=True)
         except Exception as exc:
-            raise unittest.SkipTest(f"Local Qwen/Qwen-Image snapshot is unavailable: {exc}")
+            raise unittest.SkipTest(
+                f"Local Qwen/Qwen-Image snapshot is unavailable: {exc}"
+            )
 
         cls.model_root = tempfile.mkdtemp(prefix="sglang_qwen_model_")
         cls.model_path = os.path.join(cls.model_root, "Qwen-Image")
@@ -73,7 +75,9 @@ class TestHttpWeightCheckerQwenMultiGpu(unittest.TestCase):
         shutil.rmtree(cls.model_root, ignore_errors=True)
 
     def test_snapshot_compare_and_mismatch_detection_on_qwen_multigpu(self):
-        stdout_path = Path(tempfile.mkdtemp(prefix="sglang_qwen_weight_checker_")) / "server.log"
+        stdout_path = (
+            Path(tempfile.mkdtemp(prefix="sglang_qwen_weight_checker_")) / "server.log"
+        )
         stdout_fh = stdout_path.open("w", encoding="utf-8", buffering=1)
         process = None
         try:
@@ -152,7 +156,11 @@ class TestHttpWeightCheckerQwenMultiGpu(unittest.TestCase):
         return process, port
 
     def _wait_for_health(
-        self, process: subprocess.Popen, port: int, stdout_path: Path, deadline: float = 1800.0
+        self,
+        process: subprocess.Popen,
+        port: int,
+        stdout_path: Path,
+        deadline: float = 1800.0,
     ) -> None:
         end = time.time() + deadline
         while time.time() < end:
