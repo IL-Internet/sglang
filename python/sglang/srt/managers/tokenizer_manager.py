@@ -44,6 +44,9 @@ from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.async_mm_data_processor import AsyncMMDataProcessor
+from sglang.srt.managers.beam_search_tokenizer_manager_mixin import (
+    BeamSearchTokenizerManagerMixin,
+)
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -173,7 +176,11 @@ class InputFormat(Enum):
     CROSS_ENCODER_PAIRS = 3  # Cross-encoder pairs like [["query", "document"]]
 
 
-class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixin):
+class TokenizerManager(
+    BeamSearchTokenizerManagerMixin,
+    TokenizerCommunicatorMixin,
+    TokenizerManagerMultiItemMixin,
+):
     """TokenizerManager is a process that tokenizes the text."""
 
     def __init__(
@@ -1150,6 +1157,16 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
             out = state.out_list[-1]
 
             state.out_list = []
+
+            # If this is a beam search result, convert it to a regular out dict so
+            # all subsequent finished/logging/metrics logic is shared automatically.
+            if out.get("beam_results"):
+                if not state.finished:
+                    # Intermediate beam search output — skip until finished
+                    state.event.clear()
+                    continue
+                out = self.build_beam_search_out(out)
+
             if state.finished:
                 # For non-streaming cases, response has not been sent yet (`response_sent_to_client_time` has not been set yet).
                 # Record response sent time right before we log finished results and metrics.
@@ -1570,7 +1587,12 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
-            if isinstance(recv_obj, BatchStrOutput):
+            # Build beam search out dict after meta_info is fully populated,
+            beam_out_dict = self.try_build_beam_search_out_dict(recv_obj, i, meta_info)
+
+            if beam_out_dict is not None:
+                out_dict = beam_out_dict
+            elif isinstance(recv_obj, BatchStrOutput):
                 state.text += recv_obj.output_strs[i]
                 # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
                 is_stream = getattr(state.obj, "stream", False)
