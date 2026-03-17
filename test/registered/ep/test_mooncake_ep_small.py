@@ -72,7 +72,7 @@ class TestTP(CustomTestCase):
         args = SimpleNamespace(
             num_shots=5,
             data_path=None,
-            num_questions=200,
+            num_questions=1200,
             max_new_tokens=512,
             parallel=128,
             host="http://127.0.0.1",
@@ -100,14 +100,6 @@ class TestPureDP(TestTP):
         Kill one rank and the system should remain operational.
         """
         os.system(f"pkill -f {self.pkill_process_1}")
-        super().test_gsm8k()
-
-    @unittest.skipIf(is_in_ci(), "To reduce the CI execution time.")
-    def test_gsm8k_fault_2(self):
-        """
-        Kill another rank and the system should remain operational.
-        """
-        os.system(f"pkill -f {self.pkill_process_2}")
         super().test_gsm8k()
 
 

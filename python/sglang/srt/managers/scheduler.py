@@ -3370,8 +3370,8 @@ def run_scheduler_process(
             dp_rank,
         )
 
-        # Send initialization info back to the parent process
-        pipe_writer.send(scheduler.get_init_info())
+        if not server_args.mooncake_extend_group:
+            pipe_writer.send(scheduler.get_init_info())
 
         # Run the event loop (blocks until shutdown)
         scheduler.run_event_loop()

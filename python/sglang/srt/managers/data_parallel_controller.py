@@ -13,6 +13,7 @@
 # ==============================================================================
 """A controller that dispatches requests to multiple data parallel workers."""
 
+import dataclasses
 import faulthandler
 import logging
 import multiprocessing as mp
@@ -20,7 +21,7 @@ import signal
 import threading
 import time
 from enum import Enum, auto
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Set
 
 import psutil
 import setproctitle
@@ -150,7 +151,10 @@ class DataParallelController:
 
         # Launch data parallel workers
         self.scheduler_procs = []
+        self.scheduler_procs_by_global_rank: Dict[int, mp.Process] = {}
+        self.recovering_global_ranks: Set[int] = set()
         self.workers: List[zmq.Socket] = [None] * server_args.dp_size
+        self.worker_ports = []
         self.status: List[bool] = [True] * server_args.dp_size
 
         if server_args.enable_dp_attention:
@@ -182,11 +186,209 @@ class DataParallelController:
         for worker in self.workers[:: self.control_message_step]:
             worker.send_pyobj(obj)
 
+    def _global_rank_to_dp_rank(self, global_rank: int) -> int:
+        tp_rank = global_rank % self.server_args.tp_size
+        _, _, dp_rank = compute_dp_attention_world_info(
+            self.server_args.enable_dp_attention,
+            tp_rank,
+            self.server_args.tp_size,
+            self.server_args.dp_size,
+            self.server_args.attn_cp_size,
+        )
+        return dp_rank
+
+    def _register_scheduler_proc(self, global_rank: int, proc: mp.Process) -> None:
+        self.scheduler_procs.append(proc)
+        self.scheduler_procs_by_global_rank[global_rank] = proc
+
+    def maybe_recover_dead_schedulers(self) -> None:
+        if not self.server_args.enable_dp_attention:
+            return
+
+        dead_ranks = []
+        for global_rank, proc in list(self.scheduler_procs_by_global_rank.items()):
+            if proc.exitcode is None or global_rank in self.recovering_global_ranks:
+                continue
+
+            dp_rank = self._global_rank_to_dp_rank(global_rank)
+            if self.status[dp_rank]:
+                logger.error(
+                    "Detected dead scheduler for global_rank=%s pid=%s exitcode=%s",
+                    global_rank,
+                    proc.pid,
+                    proc.exitcode,
+                )
+            self.status[dp_rank] = False
+            dead_ranks.append(global_rank)
+
+        if not dead_ranks:
+            return
+
+        self.recovering_global_ranks.update(dead_ranks)
+        try:
+            self.handle_recover_ranks_req(dead_ranks)
+        finally:
+            self.recovering_global_ranks.difference_update(dead_ranks)
+
+    def handle_recover_ranks_req(self, ranks_to_recover: List[int]):
+        """Handle request to recover specific ranks.
+
+        This method:
+        1. Launches new processes for the specified global ranks
+        2. Sends a message to all workers to call try_recover_ranks
+        """
+        logger.info(f"Recovering ranks: {ranks_to_recover}")
+        assert self.server_args.enable_dp_attention
+
+        # Get worker ports if needed
+        if self.server_args.node_rank == 0:
+            for rank in ranks_to_recover:
+                port_and_socket = get_zmq_socket(self.context, zmq.PUSH)
+                self.worker_ports[rank] = port_and_socket[0]
+                self.workers[rank] = port_and_socket[1]
+
+        broadcasted_ports = self._broadcast_worker_ports(
+            self.server_args, self.worker_ports if self.worker_ports else None
+        )
+
+        # Launch processes for each rank that needs to be recovered
+        # We need to determine which ranks belong to this node
+        pp_size_per_node = max(self.server_args.pp_size // self.server_args.nnodes, 1)
+        nnodes_per_pp_rank = max(self.server_args.nnodes // self.server_args.pp_size, 1)
+        pp_rank_range = range(
+            pp_size_per_node * (self.server_args.node_rank // nnodes_per_pp_rank),
+            pp_size_per_node * (self.server_args.node_rank // nnodes_per_pp_rank + 1),
+        )
+
+        nnodes_per_tp_group = nnodes_per_pp_rank
+        tp_size_per_node = self.server_args.tp_size // nnodes_per_tp_group
+        tp_rank_range = range(
+            tp_size_per_node * (self.server_args.node_rank % nnodes_per_tp_group),
+            tp_size_per_node * (self.server_args.node_rank % nnodes_per_tp_group + 1),
+        )
+
+        # Launch processes for ranks that belong to this node
+        for global_rank in ranks_to_recover:
+            # Compute tp_rank and pp_rank from global_rank
+            # Assuming pp_size=1 for dp_attention: global_rank = tp_rank
+            tp_rank = global_rank
+            pp_rank = 0  # Assuming pp_size=1
+
+            # Check if this rank belongs to this node
+            if pp_rank in pp_rank_range and tp_rank in tp_rank_range:
+                # Compute dp_rank from tp_rank
+                _, _, dp_rank = compute_dp_attention_world_info(
+                    self.server_args.enable_dp_attention,
+                    tp_rank,
+                    self.server_args.tp_size,
+                    self.server_args.dp_size,
+                    self.server_args.attn_cp_size,
+                )
+
+                # Use helper method to compute parallelism info
+                gpu_id, attn_cp_rank, moe_dp_rank, moe_ep_rank = (
+                    self._compute_rank_parallel_info(
+                        tp_rank, pp_rank, pp_size_per_node, tp_size_per_node
+                    )
+                )
+
+                # Create port args for this rank
+                rank_port_args = PortArgs.init_new(
+                    self.server_args, dp_rank, broadcasted_ports
+                )
+                rank_port_args.nccl_port = self.port_args.nccl_port
+
+                # Launch the process
+                reader, writer = mp.Pipe(duplex=False)
+                memory_saver_adapter = TorchMemorySaverAdapter.create(
+                    enable=self.server_args.enable_memory_saver
+                )
+
+                rank_server_args = dataclasses.replace(
+                    self.server_args, mooncake_extend_group=True
+                )
+
+                with self.env_lock, maybe_reindex_device_id(gpu_id) as gpu_id:
+                    proc = mp.Process(
+                        target=self.run_scheduler_process_func,
+                        args=(
+                            rank_server_args,
+                            rank_port_args,
+                            gpu_id,
+                            tp_rank,
+                            attn_cp_rank,
+                            moe_dp_rank,
+                            moe_ep_rank,
+                            pp_rank,
+                            dp_rank,
+                            writer,
+                        ),
+                    )
+                    with memory_saver_adapter.configure_subprocess(), numa_utils.configure_subprocess(
+                        self.server_args, gpu_id
+                    ):
+                        proc.start()
+
+                self._register_scheduler_proc(global_rank, proc)
+                logger.info(
+                    f"Launched process for global_rank={global_rank}, tp_rank={tp_rank}, dp_rank={dp_rank}"
+                )
+
+    def _compute_rank_parallel_info(
+        self,
+        tp_rank: int,
+        pp_rank: int,
+        pp_size_per_node: int,
+        tp_size_per_node: int,
+        server_args: Optional[ServerArgs] = None,
+    ):
+        """Compute parallelism info for a given tp_rank and pp_rank.
+
+        Args:
+            tp_rank: Tensor parallelism rank
+            pp_rank: Pipeline parallelism rank
+            pp_size_per_node: PP size per node
+            tp_size_per_node: TP size per node
+            server_args: ServerArgs to use (defaults to self.server_args)
+
+        Returns:
+            Tuple of (gpu_id, attn_cp_rank, moe_dp_rank, moe_ep_rank)
+        """
+        args = server_args if server_args is not None else self.server_args
+
+        attn_dp_size = args.dp_size
+
+        # Parallelism hierarchy (outermost to innermost):
+        # - Attention: Global(TP) -> DP -> ATTN_CP -> ATTN_TP (innermost)
+        # - MoE: Global(TP) -> MOE_DP -> EP -> MOE_TP (innermost)
+        attn_tp_size = args.tp_size // attn_dp_size // args.attn_cp_size
+        attn_cp_rank = (tp_rank // attn_tp_size) % args.attn_cp_size
+        moe_dp_rank = tp_rank // (args.tp_size // args.moe_dp_size)
+        moe_ep_rank = (
+            tp_rank
+            % (args.tp_size // args.moe_dp_size)
+            // (args.tp_size // args.moe_dp_size // args.ep_size)
+        )
+
+        gpu_id = (
+            args.base_gpu_id
+            + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+            + (tp_rank % tp_size_per_node) * args.gpu_id_step
+        )
+
+        return gpu_id, attn_cp_rank, moe_dp_rank, moe_ep_rank
+
     def handle_load_update_req(self, obj):
         self.dp_budget.update_budget(obj)
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
-        self.status = ranks.status
+        if self.status != ranks.status:
+            self.status = ranks.status
+            if self.server_args.enable_dp_attention and not all(ranks.status):
+                ranks_to_recover = [
+                    i for i in range(len(ranks.status)) if not ranks.status[i]
+                ]
+                self.handle_recover_ranks_req(ranks_to_recover)
 
     def dispatching_with_trace(self, req: Req):
         req.time_stats = DPControllerReqTimeStats.new_from_obj(req.time_stats)
@@ -360,16 +562,15 @@ class DataParallelController:
         self, server_args: ServerArgs, port_args: PortArgs
     ):
         # Pre-allocate worker ports on node 0 to avoid conflicts
-        worker_ports = []
         if server_args.node_rank == 0:
             for dp_rank in range(server_args.dp_size):
                 port_and_socket = get_zmq_socket(self.context, zmq.PUSH)
-                worker_ports.append(port_and_socket[0])
+                self.worker_ports.append(port_and_socket[0])
                 self.workers[dp_rank] = port_and_socket[1]
                 logger.debug(f"Assigned port {port_and_socket[0]} to worker {dp_rank}")
 
         broadcasted_ports = self._broadcast_worker_ports(
-            server_args, worker_ports if worker_ports else None
+            server_args, self.worker_ports if self.worker_ports else None
         )
         self.launch_tensor_parallel_group(
             server_args, port_args, 0, None, broadcasted_ports
@@ -480,7 +681,8 @@ class DataParallelController:
                         server_args, gpu_id
                     ):
                         proc.start()
-                self.scheduler_procs.append(proc)
+                global_rank = pp_rank * server_args.tp_size + tp_rank
+                self._register_scheduler_proc(global_rank, proc)
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading
@@ -549,6 +751,7 @@ class DataParallelController:
 
     def event_loop(self):
         while True:
+            self.maybe_recover_dead_schedulers()
             while True:
                 self.soft_watchdog.feed()
                 try:

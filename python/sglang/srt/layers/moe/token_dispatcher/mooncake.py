@@ -57,10 +57,15 @@ assert isinstance(MooncakeCombineInput, CombineInput)
 
 
 class EPBuffer:
+    _needs_ep_member_refresh = False
     _buffer = None
     _hidden_size: Optional[int] = None
     _num_max_dispatch_tokens_per_rank: Optional[int] = None
     _num_experts: Optional[int] = None
+
+    @classmethod
+    def mark_ep_member_refresh_needed(cls):
+        cls._needs_ep_member_refresh = True
 
     @classmethod
     def get_ep_buffer(
@@ -73,6 +78,9 @@ class EPBuffer:
         num_experts: int = -1,
     ):
         if cls._buffer is not None:
+            if cls._needs_ep_member_refresh:
+                cls._buffer.update_ep_member()
+                cls._needs_ep_member_refresh = False
             return cls._buffer
 
         # Lazy import Buffer to avoid creating CUDA context at module import time

@@ -72,7 +72,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
-from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager, try_recover_ranks
 from sglang.srt.elastic_ep.expert_backup_client import ExpertBackupClient
 from sglang.srt.environ import envs
 from sglang.srt.eplb.eplb_manager import EPLBManager
@@ -86,6 +86,7 @@ from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
     compute_initial_expert_location_metadata,
     get_global_expert_location_metadata,
+    broadcast_global_expert_location_metadata,
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
@@ -111,6 +112,7 @@ from sglang.srt.layers.moe.routed_experts_capturer import (
     get_global_experts_capturer,
     set_global_experts_capturer,
 )
+from sglang.srt.layers.moe.token_dispatcher import MooncakeEPDispatcher
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.layers.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.layers.sampler import create_sampler
@@ -157,6 +159,7 @@ from sglang.srt.server_args import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     MultiprocessingSerializer,
+    broadcast_pyobj,
     cpu_has_amx_support,
     dynamic_import,
     empty_context,
@@ -422,6 +425,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self.initialize(pre_model_load_memory)
         self.check_quantized_moe_compatibility()
 
+        if (
+            self.server_args.elastic_ep_backend == "mooncake"
+            and self.server_args.mooncake_extend_group
+        ):
+            self._join_deferred_mooncake_groups()
+            self._finish_deferred_mooncake_recovery()
+            ElasticEPStateManager.reset(self.server_args)
+
         if self.is_multimodal:
             sanity_check_mm_pad_shift_value(self.model_config.vocab_size)
 
@@ -614,6 +625,14 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Init routed experts capturer
         self.init_routed_experts_capturer()
 
+        if self.server_args.mooncake_extend_group and self.device in ["cuda", "musa"]:
+            active_ranks = torch.zeros(self.tp_size, dtype=torch.int32)
+            active_ranks[self.tp_rank] = 1
+            elastic_ep_state = ElasticEPStateManager.instance()
+            elastic_ep_state.active_ranks = active_ranks.cuda()
+            elastic_ep_state.snapshot_active_to_last()
+            elastic_ep_state.sync_active_to_cpu()
+
         if self.device == "cuda" or self.device == "musa":
             self.init_cublas()
             self.init_attention_backend()
@@ -639,6 +658,54 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self.init_piecewise_cuda_graphs()
 
         self.prealloc_symmetric_memory_pool()
+
+    def _join_deferred_mooncake_groups(self):
+        from mooncake import ep as mooncake_ep
+
+        from sglang.srt.distributed import parallel_state
+
+        joined_backends = []
+
+        def join_backend(label: str, backend):
+            if any(backend is joined_backend for joined_backend in joined_backends):
+                return
+            logger.info("Recovered rank joining deferred Mooncake backend %s", label)
+            mooncake_ep.join_group(backend)
+            joined_backends.append(backend)
+
+        join_backend(
+            "default_world",
+            dist.group.WORLD._get_backend(torch.device("cuda")),
+        )
+
+        for group_ref in parallel_state._groups.values():
+            group = group_ref()
+            if group is None or group.world_size <= 1:
+                continue
+
+            join_backend(
+                f"{group.unique_name}:device",
+                group.device_group._get_backend(torch.device("cuda")),
+            )
+            join_backend(
+                f"{group.unique_name}:cpu",
+                group.cpu_group._get_backend(torch.device("cpu")),
+            )
+
+            if (
+                group.use_message_queue_broadcaster
+                and group.world_size > 1
+            ):
+                # Create message queue
+                from sglang.srt.distributed.device_communicators.shm_broadcast import (
+                    MessageQueue,
+                )
+
+                group.mq_broadcaster = (
+                    MessageQueue.create_from_process_group(
+                        group.cpu_group, 1 << 22, 6
+                    )
+                )
 
     def init_routed_experts_capturer(self):
         if not self.server_args.disable_shared_experts_fusion and hasattr(
@@ -809,6 +876,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 distributed_init_method=dist_init_method,
                 timeout=self.server_args.dist_timeout,
                 moe_a2a_backend=self.server_args.moe_a2a_backend,
+                extend_group=self.server_args.mooncake_extend_group,
             )
             initialize_model_parallel(
                 tensor_model_parallel_size=self.tp_size,
@@ -818,6 +886,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 attention_context_model_parallel_size=self.attn_cp_size,
                 moe_data_model_parallel_size=self.moe_dp_size,
                 duplicate_tp_group=self.server_args.enable_pdmux,
+                extend_group=self.server_args.mooncake_extend_group,
             )
             initialize_dp_attention(
                 server_args=self.server_args,
@@ -829,7 +898,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         pre_model_load_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_world_group().world_size > 1,
+            distributed=get_world_group().world_size > 1
+            and not self.server_args.mooncake_extend_group,
             cpu_group=get_world_group().cpu_group,
         )
         self.tp_group = get_tp_group()
@@ -1136,6 +1206,117 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     get_global_server_args().load_format,
                     weight_name_filter=weight_name_filter,
                 )
+
+    def _sync_expert_weights_to_recovered_ranks(
+        self,
+        ranks_to_recover: List[int],
+    ):
+        # First, ensure that expert location metadata is fully synchronized across
+        # all ranks (including newly recovered ranks). This guarantees that
+        # old_physical_to_logical_map and related structures used by the
+        # ExpertLocationUpdater are identical everywhere, avoiding asymmetric
+        # P2P patterns after recovery.
+        metadata = get_global_expert_location_metadata()
+        if metadata is None:
+            logger.warning(
+                "No expert location metadata found, skipping expert weight / metadata sync"
+            )
+            return
+
+        world_group = get_world_group()
+        src_rank = world_group.ranks[0]
+
+        broadcast_global_expert_location_metadata(
+            src_rank=src_rank, group=world_group.device_group
+        )
+
+        # For now, we still rely on Mooncake EP and subsequent EPLB runs to move
+        # the actual expert weights as needed. The important part here is that
+        # metadata (physical_to_logical_map, etc.) is now consistent across ranks.
+
+    def _sync_first_execution_flags(self):
+        """Sync first_execution flags across all ranks after rank recovery."""
+        self.expert_location_updater._first_execution = False
+        for module in self.model.modules():
+            if isinstance(module, MooncakeEPDispatcher):
+                module._get_impl().first_execution = False
+
+    def _handle_rank_recovery(self, ranks_to_recover: List[int]):
+        """Handle rank recovery logic after try_recover_ranks returns successfully."""
+        import torch.distributed as dist
+
+        # To sync with the new ranks' load_weight barrier
+        dist.barrier(group=get_tp_group().cpu_group)
+
+        ElasticEPStateManager.reset(self.server_args)
+
+        # To sync with the new ranks' graph capture barrier
+        dist.all_reduce(
+            torch.tensor([0], dtype=torch.int32, device="cuda"),
+            group=get_tp_group().device_group,
+        )
+        torch.cuda.synchronize()
+
+        self.forward_pass_id = 0
+
+        # Skip EPLB rebalance after rank recovery.
+        # Instead of using EPLB (which relies on old_expert_location_metadata
+        # that is incorrect for recovered ranks), we directly sync expert
+        # weights from healthy ranks to recovered ranks.
+        # See: https://github.com/sgl-project/sglang/pull/15771
+        if self.eplb_manager is not None:
+            self.eplb_manager.reset_generator()
+            # Directly sync expert weights to recovered ranks instead of
+            # running EPLB rebalance which causes asymmetric P2P operations
+            # due to incorrect old metadata for recovered ranks.
+            self._sync_expert_weights_to_recovered_ranks(ranks_to_recover)
+
+            # Sync first_execution flags so recovered ranks and healthy
+            # ranks behave consistently in dispatch/combine.
+            self._sync_first_execution_flags()
+
+            # Force sync elastic_ep_state to prevent forward pass from
+            # triggering EPLB again (is_active_equal_last should return True)
+            elastic_ep_state = ElasticEPStateManager.instance()
+            if elastic_ep_state is not None:
+                elastic_ep_state.snapshot_active_to_last()
+                elastic_ep_state.sync_active_to_cpu()
+
+        # To sync with the new ranks' random seed setup
+        self.random_seed = broadcast_pyobj(
+            [self.server_args.random_seed],
+            self.tp_size * self.pp_rank + self.tp_rank,
+            get_world_group().cpu_group,
+            src=get_world_group().ranks[0],
+        )[0]
+
+    def _get_tp_ranks_to_recover(self) -> List[int]:
+        tp_active_ranks = self.tp_group.active_ranks.detach().cpu().numpy()
+        tp_active_ranks_cpu = self.tp_group.active_ranks_cpu.detach().numpy()
+        tp_active_ranks &= tp_active_ranks_cpu
+        return [i for i in range(len(tp_active_ranks)) if not tp_active_ranks[i]]
+
+    def maybe_recover_tp_ranks(self) -> List[int]:
+        ranks_to_recover = self._get_tp_ranks_to_recover()
+        if not ranks_to_recover:
+            return []
+
+        logger.info("Begin to recover ranks %s", ranks_to_recover)
+        if not try_recover_ranks(ranks_to_recover):
+            return ranks_to_recover
+
+        self._handle_rank_recovery(ranks_to_recover)
+        logger.info("recover ranks %s done", ranks_to_recover)
+
+        return self._get_tp_ranks_to_recover()
+
+    def _finish_deferred_mooncake_recovery(self) -> None:
+        ranks_to_recover = [self.tp_rank]
+        logger.info(
+            "Recovered rank waiting for healthy ranks to finish recovery for %s",
+            ranks_to_recover,
+        )
+        self._handle_rank_recovery(ranks_to_recover)
 
     def update_weights_from_disk(
         self,
@@ -2522,6 +2703,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
         if dumper.may_enable:
             dumper.step()
+
+        self.maybe_recover_tp_ranks()
 
         return output
 
