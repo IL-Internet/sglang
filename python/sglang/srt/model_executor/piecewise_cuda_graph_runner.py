@@ -407,6 +407,7 @@ class PiecewiseCudaGraphRunner:
         set_is_extend_in_batch(False)
         kwargs = {}
         if self.is_multimodal and hasattr(self, "input_deepstack_embeds"):
+            self.input_deepstack_embeds[:num_tokens].zero_()
             kwargs["input_deepstack_embeds"] = self.input_deepstack_embeds[:num_tokens]
         with set_forward_context(
             forward_batch,
@@ -569,6 +570,7 @@ class PiecewiseCudaGraphRunner:
 
         kwargs = {}
         if self.is_multimodal and hasattr(self, "input_deepstack_embeds"):
+            self.input_deepstack_embeds[:num_tokens].zero_()
             kwargs["input_deepstack_embeds"] = self.input_deepstack_embeds[:num_tokens]
 
         # Run and capture
@@ -761,6 +763,7 @@ class PiecewiseCudaGraphRunner:
             static_forward_batch = self.replay_prepare(forward_batch, **kwargs)
             if self.is_multimodal and hasattr(self, "input_deepstack_embeds"):
                 static_num_tokens = len(static_forward_batch.input_ids)
+                self.input_deepstack_embeds[:static_num_tokens].zero_()
                 kwargs["input_deepstack_embeds"] = self.input_deepstack_embeds[
                     :static_num_tokens
                 ]
