@@ -4,6 +4,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 import torch
 
 from sglang.srt.distributed import divide
+from sglang.srt.lora.backend.lora_registry import LORA_SUPPORTED_BACKENDS
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.lora.lora import LoRAAdapter
@@ -13,11 +14,13 @@ from sglang.srt.lora.utils import (
     EMBEDDING_NAMES,
     ROW_PARALLELISM_LINEAR_LORA_NAMES,
     LoRAType,
+    copy_weight_into_buffer,
     get_hidden_dim,
     get_normalized_target_modules,
     get_stacked_multiply,
     get_target_module_name,
 )
+from sglang.srt.utils import is_pin_memory_available
 from sglang.srt.utils.hf_transformers_utils import AutoConfig
 
 logger = logging.getLogger(__name__)
@@ -58,6 +61,7 @@ class LoRAMemoryPool:
         base_model: torch.nn.Module,
         eviction_policy: str,
         lora_added_tokens_size: int,
+        enable_lora_overlap_loading: bool = False,
     ):
         self.base_hf_config: AutoConfig = base_hf_config
         self.num_layer: int = base_hf_config.num_hidden_layers
@@ -65,9 +69,11 @@ class LoRAMemoryPool:
         self.dtype: torch.dtype = dtype
         self.tp_size: int = tp_size
         self.tp_rank: int = tp_rank
+        self.device: torch.device = next(base_model.parameters()).device
         self.lora_added_tokens_size: int = lora_added_tokens_size
         self.max_lora_rank: int = max_lora_rank
         self.target_modules: Set[str] = target_modules
+        self.enable_lora_overlap_loading: bool = enable_lora_overlap_loading
 
         # Initialize eviction policy
         self.eviction_policy = get_eviction_policy(eviction_policy)
@@ -292,6 +298,481 @@ class LoRAMemoryPool:
             self.get_lora_B_shape,
         )
 
+    @staticmethod
+    def _has_module_name(weight_name: str, module_name: str) -> bool:
+        return module_name in weight_name.split(".")
+
+    @staticmethod
+    def _is_lora_a(weight_name: str) -> bool:
+        return "lora_A" in weight_name or "lora_embedding_A" in weight_name
+
+    def _get_cached_weight_for_transfer(
+        self,
+        pinned_weight_store: Dict[str, torch.Tensor],
+        cache_key: str,
+        weight: torch.Tensor,
+    ) -> torch.Tensor:
+        if not is_pin_memory_available() or not self.enable_lora_overlap_loading:
+            return weight
+
+        if weight.device.type != "cpu":
+            return weight
+
+        if weight.is_pinned():
+            return weight
+
+        cached_weight = pinned_weight_store.get(cache_key)
+        if cached_weight is None:
+            cached_weight = weight.pin_memory()
+            pinned_weight_store[cache_key] = cached_weight
+
+        return cached_weight
+
+    def _get_tp_cache_key(self, weight_name: str) -> str:
+        return f"{weight_name}#tp{self.tp_rank}"
+
+    def _find_layer_weight_item(
+        self,
+        layer_weights: Dict[str, torch.Tensor],
+        module_name: str,
+        is_lora_a: bool,
+    ) -> Optional[Tuple[str, torch.Tensor]]:
+        for weight_name, weight in layer_weights.items():
+            if self._has_module_name(weight_name, module_name) and (
+                self._is_lora_a(weight_name) == is_lora_a
+            ):
+                return weight_name, weight
+        return None
+
+    def _find_layer_weight(
+        self,
+        layer_weights: Dict[str, torch.Tensor],
+        module_name: str,
+        is_lora_a: bool,
+    ) -> Optional[torch.Tensor]:
+        item = self._find_layer_weight_item(layer_weights, module_name, is_lora_a)
+        return item[1] if item is not None else None
+
+    @staticmethod
+    def _assert_supported_backend_for_missing_gate_up_proj(
+        lora_backend_name: str,
+    ) -> None:
+        assert lora_backend_name in LORA_SUPPORTED_BACKENDS, (
+            f"LoRA weight initialization currently only supported for LoRA backends: {', '.join(b for b in LORA_SUPPORTED_BACKENDS)}"
+            f"Received backend: {lora_backend_name}. Please verify your backend configuration "
+            f"or consider implementing custom initialization logic for other backends."
+        )
+
+    @staticmethod
+    def _infer_qkv_proj_sizes(
+        b_buffer_view: torch.Tensor,
+        q_weight: Optional[torch.Tensor],
+        k_weight: Optional[torch.Tensor],
+        v_weight: Optional[torch.Tensor],
+    ) -> Tuple[int, int]:
+        q_size = None if q_weight is None else q_weight.shape[0]
+        kv_size = None
+        if k_weight is not None:
+            kv_size = k_weight.shape[0]
+        elif v_weight is not None:
+            kv_size = v_weight.shape[0]
+
+        total_size = b_buffer_view.shape[0]
+        if q_size is None and kv_size is None:
+            return total_size, 0
+        if q_size is None:
+            q_size = total_size - 2 * kv_size
+        if kv_size is None:
+            kv_size = (total_size - q_size) // 2
+
+        assert total_size == q_size + 2 * kv_size
+        return q_size, kv_size
+
+    def _load_standard_layer_weights(
+        self,
+        layer_weights: Dict[str, torch.Tensor],
+        pinned_layer_weights: Dict[str, torch.Tensor],
+        target_module: str,
+        layer_id: int,
+        buffer_id: int,
+        lora_rank: int,
+        load_lora_weight_tensor: Callable[[torch.Tensor, Optional[torch.Tensor]], None],
+        layer_module: Optional[BaseLayerWithLoRA],
+    ):
+        lora_a_item = self._find_layer_weight_item(layer_weights, target_module, True)
+        lora_b_item = self._find_layer_weight_item(layer_weights, target_module, False)
+
+        a_buffer_view = self.A_buffer[target_module][layer_id][buffer_id, :lora_rank, :]
+        if lora_a_item is None:
+            a_buffer_view.zero_()
+        else:
+            lora_a_weight_name, lora_a_weight = lora_a_item
+            if self.tp_size > 1 and layer_module is not None:
+                load_lora_weight_tensor(
+                    a_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(lora_a_weight_name),
+                        layer_module.slice_lora_a_weights(lora_a_weight, self.tp_rank),
+                    ),
+                )
+            else:
+                load_lora_weight_tensor(
+                    a_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        lora_a_weight_name,
+                        lora_a_weight,
+                    ),
+                )
+
+        b_buffer_view = self.B_buffer[target_module][layer_id][buffer_id, :, :lora_rank]
+        if lora_b_item is None:
+            b_buffer_view.zero_()
+        else:
+            lora_b_weight_name, lora_b_weight = lora_b_item
+            if self.tp_size > 1 and layer_module is not None:
+                load_lora_weight_tensor(
+                    b_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(lora_b_weight_name),
+                        layer_module.slice_lora_b_weights(lora_b_weight, self.tp_rank),
+                    ),
+                )
+            else:
+                load_lora_weight_tensor(
+                    b_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        lora_b_weight_name,
+                        lora_b_weight,
+                    ),
+                )
+
+    def _load_qkv_weights(
+        self,
+        layer_weights: Dict[str, torch.Tensor],
+        pinned_layer_weights: Dict[str, torch.Tensor],
+        layer_id: int,
+        buffer_id: int,
+        lora_rank: int,
+        load_lora_weight_tensor: Callable[[torch.Tensor, Optional[torch.Tensor]], None],
+        layer_module: Optional[BaseLayerWithLoRA],
+    ):
+        a_buffer_view = self.A_buffer["qkv_proj"][layer_id][
+            buffer_id, : 3 * lora_rank, :
+        ]
+        a_buffer_view.zero_()
+        fused_a_item = self._find_layer_weight_item(layer_weights, "qkv_proj", True)
+        if fused_a_item is not None:
+            fused_a_weight_name, fused_a_weight = fused_a_item
+            cached_fused_a_weight = self._get_cached_weight_for_transfer(
+                pinned_layer_weights,
+                fused_a_weight_name,
+                fused_a_weight,
+            )
+            if cached_fused_a_weight.shape == a_buffer_view.shape:
+                load_lora_weight_tensor(a_buffer_view, cached_fused_a_weight)
+            else:
+                for idx in range(3):
+                    load_lora_weight_tensor(
+                        a_buffer_view[idx * lora_rank : (idx + 1) * lora_rank, :],
+                        cached_fused_a_weight,
+                    )
+        else:
+            for idx, module_name in enumerate(("q_proj", "k_proj", "v_proj")):
+                lora_a_item = self._find_layer_weight_item(
+                    layer_weights, module_name, True
+                )
+                if lora_a_item is not None:
+                    lora_a_weight_name, lora_a_weight = lora_a_item
+                    load_lora_weight_tensor(
+                        a_buffer_view[idx * lora_rank : (idx + 1) * lora_rank, :],
+                        self._get_cached_weight_for_transfer(
+                            pinned_layer_weights,
+                            lora_a_weight_name,
+                            lora_a_weight,
+                        ),
+                    )
+
+        b_buffer_view = self.B_buffer["qkv_proj"][layer_id][buffer_id, :, :lora_rank]
+        b_buffer_view.zero_()
+        fused_b_item = self._find_layer_weight_item(layer_weights, "qkv_proj", False)
+        if fused_b_item is not None:
+            fused_b_weight_name, fused_b_weight = fused_b_item
+            if self.tp_size > 1 and layer_module is not None:
+                load_lora_weight_tensor(
+                    b_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(fused_b_weight_name),
+                        layer_module.slice_lora_b_weights(fused_b_weight, self.tp_rank),
+                    ),
+                )
+            else:
+                load_lora_weight_tensor(
+                    b_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        fused_b_weight_name,
+                        fused_b_weight,
+                    ),
+                )
+            return
+
+        if self.tp_size > 1:
+            assert (
+                layer_module is not None
+            ), "qkv_proj target module should exist in model"
+            q_proj_shard_size = layer_module.base_layer.q_proj_shard_size
+            kv_proj_shard_size = layer_module.base_layer.kv_proj_shard_size
+            q_start_idx = q_proj_shard_size * self.tp_rank
+            q_end_idx = q_start_idx + q_proj_shard_size
+
+            kv_shard_id = self.tp_rank // layer_module.base_layer.num_kv_head_replicas
+            kv_start_idx = kv_proj_shard_size * kv_shard_id
+            kv_end_idx = kv_start_idx + kv_proj_shard_size
+
+            q_weight_item = self._find_layer_weight_item(layer_weights, "q_proj", False)
+            if q_weight_item is not None:
+                q_weight_name, q_weight = q_weight_item
+                load_lora_weight_tensor(
+                    b_buffer_view[:q_proj_shard_size, :],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(q_weight_name),
+                        q_weight[q_start_idx:q_end_idx, :],
+                    ),
+                )
+            k_weight_item = self._find_layer_weight_item(layer_weights, "k_proj", False)
+            if k_weight_item is not None:
+                k_weight_name, k_weight = k_weight_item
+                load_lora_weight_tensor(
+                    b_buffer_view[
+                        q_proj_shard_size : q_proj_shard_size + kv_proj_shard_size, :
+                    ],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(k_weight_name),
+                        k_weight[kv_start_idx:kv_end_idx, :],
+                    ),
+                )
+            v_weight_item = self._find_layer_weight_item(layer_weights, "v_proj", False)
+            if v_weight_item is not None:
+                v_weight_name, v_weight = v_weight_item
+                load_lora_weight_tensor(
+                    b_buffer_view[
+                        q_proj_shard_size
+                        + kv_proj_shard_size : q_proj_shard_size
+                        + 2 * kv_proj_shard_size,
+                        :,
+                    ],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(v_weight_name),
+                        v_weight[kv_start_idx:kv_end_idx, :],
+                    ),
+                )
+            return
+
+        q_weight_item = self._find_layer_weight_item(layer_weights, "q_proj", False)
+        k_weight_item = self._find_layer_weight_item(layer_weights, "k_proj", False)
+        v_weight_item = self._find_layer_weight_item(layer_weights, "v_proj", False)
+        q_weight = q_weight_item[1] if q_weight_item is not None else None
+        k_weight = k_weight_item[1] if k_weight_item is not None else None
+        v_weight = v_weight_item[1] if v_weight_item is not None else None
+        q_size, kv_size = self._infer_qkv_proj_sizes(
+            b_buffer_view, q_weight, k_weight, v_weight
+        )
+
+        if q_weight_item is not None:
+            q_weight_name, q_weight = q_weight_item
+            load_lora_weight_tensor(
+                b_buffer_view[:q_size, :],
+                self._get_cached_weight_for_transfer(
+                    pinned_layer_weights,
+                    q_weight_name,
+                    q_weight,
+                ),
+            )
+        if k_weight_item is not None:
+            k_weight_name, k_weight = k_weight_item
+            load_lora_weight_tensor(
+                b_buffer_view[q_size : q_size + kv_size, :],
+                self._get_cached_weight_for_transfer(
+                    pinned_layer_weights,
+                    k_weight_name,
+                    k_weight,
+                ),
+            )
+        if v_weight_item is not None:
+            v_weight_name, v_weight = v_weight_item
+            load_lora_weight_tensor(
+                b_buffer_view[q_size + kv_size :, :],
+                self._get_cached_weight_for_transfer(
+                    pinned_layer_weights,
+                    v_weight_name,
+                    v_weight,
+                ),
+            )
+
+    def _load_gate_up_weights(
+        self,
+        layer_weights: Dict[str, torch.Tensor],
+        pinned_layer_weights: Dict[str, torch.Tensor],
+        layer_id: int,
+        buffer_id: int,
+        lora_rank: int,
+        load_lora_weight_tensor: Callable[[torch.Tensor, Optional[torch.Tensor]], None],
+        layer_module: Optional[BaseLayerWithLoRA],
+        lora_backend_name: str,
+    ):
+        a_buffer_view = self.A_buffer["gate_up_proj"][layer_id][
+            buffer_id, : 2 * lora_rank, :
+        ]
+        a_buffer_view.zero_()
+        fused_a_item = self._find_layer_weight_item(layer_weights, "gate_up_proj", True)
+        if fused_a_item is not None:
+            fused_a_weight_name, fused_a_weight = fused_a_item
+            cached_fused_a_weight = self._get_cached_weight_for_transfer(
+                pinned_layer_weights,
+                fused_a_weight_name,
+                fused_a_weight,
+            )
+            if cached_fused_a_weight.shape == a_buffer_view.shape:
+                load_lora_weight_tensor(a_buffer_view, cached_fused_a_weight)
+            else:
+                for idx in range(2):
+                    load_lora_weight_tensor(
+                        a_buffer_view[idx * lora_rank : (idx + 1) * lora_rank, :],
+                        cached_fused_a_weight,
+                    )
+        else:
+            gate_a_item = self._find_layer_weight_item(layer_weights, "gate_proj", True)
+            up_a_item = self._find_layer_weight_item(layer_weights, "up_proj", True)
+            if gate_a_item is not None and up_a_item is None:
+                self._assert_supported_backend_for_missing_gate_up_proj(
+                    lora_backend_name
+                )
+
+            if gate_a_item is not None:
+                gate_a_weight_name, gate_a_weight = gate_a_item
+                load_lora_weight_tensor(
+                    a_buffer_view[:lora_rank, :],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        gate_a_weight_name,
+                        gate_a_weight,
+                    ),
+                )
+            if up_a_item is not None:
+                up_a_weight_name, up_a_weight = up_a_item
+                load_lora_weight_tensor(
+                    a_buffer_view[lora_rank : 2 * lora_rank, :],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        up_a_weight_name,
+                        up_a_weight,
+                    ),
+                )
+
+        b_buffer_view = self.B_buffer["gate_up_proj"][layer_id][
+            buffer_id, :, :lora_rank
+        ]
+        b_buffer_view.zero_()
+        fused_b_item = self._find_layer_weight_item(
+            layer_weights, "gate_up_proj", False
+        )
+        if fused_b_item is not None:
+            fused_b_weight_name, fused_b_weight = fused_b_item
+            if self.tp_size > 1 and layer_module is not None:
+                load_lora_weight_tensor(
+                    b_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(fused_b_weight_name),
+                        layer_module.slice_lora_b_weights(fused_b_weight, self.tp_rank),
+                    ),
+                )
+            else:
+                load_lora_weight_tensor(
+                    b_buffer_view,
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        fused_b_weight_name,
+                        fused_b_weight,
+                    ),
+                )
+            return
+
+        gate_weight = self._find_layer_weight(layer_weights, "gate_proj", False)
+        up_weight = self._find_layer_weight(layer_weights, "up_proj", False)
+        if gate_weight is not None and up_weight is None:
+            self._assert_supported_backend_for_missing_gate_up_proj(lora_backend_name)
+
+        if self.tp_size > 1:
+            assert (
+                layer_module is not None
+            ), "gate_up_proj target module should exist in model"
+            shard_size = layer_module.base_layer.output_partition_sizes[0]
+            start_idx = self.tp_rank * shard_size
+            end_idx = start_idx + shard_size
+
+            gate_weight_item = self._find_layer_weight_item(
+                layer_weights, "gate_proj", False
+            )
+            if gate_weight_item is not None:
+                gate_weight_name, gate_weight = gate_weight_item
+                load_lora_weight_tensor(
+                    b_buffer_view[:shard_size, :],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(gate_weight_name),
+                        gate_weight[start_idx:end_idx, :],
+                    ),
+                )
+            up_weight_item = self._find_layer_weight_item(
+                layer_weights, "up_proj", False
+            )
+            if up_weight_item is not None:
+                up_weight_name, up_weight = up_weight_item
+                load_lora_weight_tensor(
+                    b_buffer_view[shard_size : 2 * shard_size, :],
+                    self._get_cached_weight_for_transfer(
+                        pinned_layer_weights,
+                        self._get_tp_cache_key(up_weight_name),
+                        up_weight[start_idx:end_idx, :],
+                    ),
+                )
+            return
+
+        gate_size = self.base_hf_config.intermediate_size
+        gate_weight_item = self._find_layer_weight_item(
+            layer_weights, "gate_proj", False
+        )
+        if gate_weight_item is not None:
+            gate_weight_name, gate_weight = gate_weight_item
+            load_lora_weight_tensor(
+                b_buffer_view[:gate_size, :],
+                self._get_cached_weight_for_transfer(
+                    pinned_layer_weights,
+                    gate_weight_name,
+                    gate_weight,
+                ),
+            )
+        up_weight_item = self._find_layer_weight_item(layer_weights, "up_proj", False)
+        if up_weight_item is not None:
+            up_weight_name, up_weight = up_weight_item
+            load_lora_weight_tensor(
+                b_buffer_view[gate_size:, :],
+                self._get_cached_weight_for_transfer(
+                    pinned_layer_weights,
+                    up_weight_name,
+                    up_weight,
+                ),
+            )
+
     def prepare_lora_batch(
         self,
         cur_uids: Set[Optional[str]],
@@ -393,7 +874,7 @@ class LoRAMemoryPool:
                 assert (
                     buffer_view.shape == weight.shape
                 ), f"LoRA buffer shape {buffer_view.shape} does not match weight shape {weight.shape}."
-                buffer_view.copy_(weight, non_blocking=True)
+                copy_weight_into_buffer(buffer_view, weight)
 
         if uid is None:
             for i in range(self.num_layer):
@@ -410,48 +891,49 @@ class LoRAMemoryPool:
         assert lora_adapter is not None
         lora_rank = lora_adapter.config.r
         for layer_id in range(self.num_layer):
-            layer_weights = lora_adapter.layers[layer_id].weights
-            temp_A_buffer: Dict[str, Optional[torch.Tensor]] = {
-                target_module: None for target_module in self.A_buffer
-            }
-            temp_B_buffer: Dict[str, Optional[torch.Tensor]] = {
-                target_module: None for target_module in self.B_buffer
-            }
-            for name, weights in layer_weights.items():
-                target_module = get_target_module_name(name, self.target_modules)
-                if "lora_A" in name:
-                    temp_A_buffer[target_module] = weights
+            layer = lora_adapter.layers[layer_id]
+            layer_weights = layer.weights
+            pinned_layer_weights = layer.pinned_weights
+            cur_layer_modules = lora_modules[layer_id]
+            modules_by_target = {}
+            for module_name, module in cur_layer_modules.items():
+                target_module = get_target_module_name(module_name, self.target_modules)
+                modules_by_target[target_module] = module
+
+            for target_module in self.A_buffer:
+                layer_module = modules_by_target.get(target_module)
+                if target_module == "qkv_proj":
+                    self._load_qkv_weights(
+                        layer_weights,
+                        pinned_layer_weights,
+                        layer_id,
+                        buffer_id,
+                        lora_rank,
+                        load_lora_weight_tensor,
+                        layer_module,
+                    )
+                elif target_module == "gate_up_proj":
+                    self._load_gate_up_weights(
+                        layer_weights,
+                        pinned_layer_weights,
+                        layer_id,
+                        buffer_id,
+                        lora_rank,
+                        load_lora_weight_tensor,
+                        layer_module,
+                        lora_adapter.lora_backend.name,
+                    )
                 else:
-                    temp_B_buffer[target_module] = weights
-
-            if self.tp_size > 1:
-                cur_layer_modules = lora_modules[layer_id]
-                for module_name, module in cur_layer_modules.items():
-                    target_module = get_target_module_name(
-                        module_name, self.target_modules
+                    self._load_standard_layer_weights(
+                        layer_weights,
+                        pinned_layer_weights,
+                        target_module,
+                        layer_id,
+                        buffer_id,
+                        lora_rank,
+                        load_lora_weight_tensor,
+                        layer_module,
                     )
-
-                    if temp_A_buffer[target_module] is None:
-                        # Skip weight slicing if the weight is not present in the adapter
-                        continue
-
-                    temp_A_buffer[target_module] = module.slice_lora_a_weights(
-                        temp_A_buffer[target_module], self.tp_rank
-                    )
-                    temp_B_buffer[target_module] = module.slice_lora_b_weights(
-                        temp_B_buffer[target_module], self.tp_rank
-                    )
-
-            for name, weights in temp_A_buffer.items():
-                c = get_stacked_multiply(name)
-                target_buffer = self.A_buffer[name][layer_id]
-                buffer_view = target_buffer[buffer_id, : lora_rank * c, :]
-                load_lora_weight_tensor(buffer_view, weights)
-
-            for name, weights in temp_B_buffer.items():
-                target_buffer = self.B_buffer[name][layer_id]
-                buffer_view = target_buffer[buffer_id, :, :lora_rank]
-                load_lora_weight_tensor(buffer_view, weights)
 
         if lora_adapter.embedding_layers:
 
@@ -465,7 +947,14 @@ class LoRAMemoryPool:
                         buffer_view = self.new_embeddings_buffer["input_embeddings"][
                             buffer_id, :lora_added_tokens_size
                         ]
-                        load_lora_weight_tensor(buffer_view, weights)
+                        load_lora_weight_tensor(
+                            buffer_view,
+                            self._get_cached_weight_for_transfer(
+                                lora_adapter.pinned_added_tokens_embeddings,
+                                name,
+                                weights,
+                            ),
+                        )
 
             # load vocab_emb and lm_head
             for name, weights in lora_adapter.embedding_layers.items():
@@ -480,13 +969,19 @@ class LoRAMemoryPool:
                         :lora_rank,
                         : (org_vocab_size + lora_added_tokens_size),
                     ]
-                    load_lora_weight_tensor(buffer_view, weights)
+                    load_lora_weight_tensor(
+                        buffer_view,
+                        self._get_cached_weight_for_transfer(
+                            lora_adapter.pinned_embedding_layers,
+                            name,
+                            weights,
+                        ),
+                    )
                 elif (
                     target_module == "embed_tokens"
                     and "embed_tokens" in name
                     and ("lora_embedding_B" in name or "lora_B" in name)
                 ):
-                    lora_b_weights = weights
                     # [to-do] support TP
                     # if self.tp_size > 1:
                     #     cur_module = lora_embeddings_modules[target_module]
@@ -498,7 +993,14 @@ class LoRAMemoryPool:
                     buffer_view = self.embedding_B_buffer[target_module][
                         buffer_id, :, :lora_rank
                     ]
-                    load_lora_weight_tensor(buffer_view, lora_b_weights)
+                    load_lora_weight_tensor(
+                        buffer_view,
+                        self._get_cached_weight_for_transfer(
+                            lora_adapter.pinned_embedding_layers,
+                            name,
+                            weights,
+                        ),
+                    )
 
                 elif (
                     target_module == "lm_head"
@@ -511,13 +1013,19 @@ class LoRAMemoryPool:
                         :lora_rank,
                         :,
                     ]
-                    load_lora_weight_tensor(buffer_view, weights)
+                    load_lora_weight_tensor(
+                        buffer_view,
+                        self._get_cached_weight_for_transfer(
+                            lora_adapter.pinned_embedding_layers,
+                            name,
+                            weights,
+                        ),
+                    )
                 elif (
                     target_module == "lm_head"
                     and "lm_head" in name
                     and ("lora_embedding_B" in name or "lora_B" in name)
                 ):
-                    lora_b_weights = weights
                     # [to-do] support TP
                     # if self.tp_size > 1:
                     #     cur_module = lora_embeddings_modules[target_module]
@@ -532,7 +1040,14 @@ class LoRAMemoryPool:
                         : (org_vocab_size + self.lora_added_tokens_size),
                         :lora_rank,
                     ]
-                    load_lora_weight_tensor(buffer_view, lora_b_weights)
+                    load_lora_weight_tensor(
+                        buffer_view,
+                        self._get_cached_weight_for_transfer(
+                            lora_adapter.pinned_embedding_layers,
+                            name,
+                            weights,
+                        ),
+                    )
         else:
             # Zero out embedding/lm_head buffers for adapters without embedding LoRA
             # to avoid using garbage values from uninitialized memory

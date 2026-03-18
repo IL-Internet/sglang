@@ -43,6 +43,7 @@ class LoRALayer(nn.Module):
 
         # lora weights in cpu. The weights are loaded from checkpoint.
         self.weights: Dict[str, torch.Tensor] = {}
+        self.pinned_weights: Dict[str, torch.Tensor] = {}
 
 
 class LoRAAdapter(nn.Module):
@@ -54,6 +55,7 @@ class LoRAAdapter(nn.Module):
         base_hf_config: AutoConfig,
         load_config: LoadConfig,
         lora_backend: BaseLoRABackend,
+        enable_zero_copy_load: bool = False,
     ):
         super().__init__()
         self.uid: str = uid
@@ -62,6 +64,7 @@ class LoRAAdapter(nn.Module):
         self.base_hf_config: AutoConfig = base_hf_config
         self.load_config: LoadConfig = load_config
         self.lora_backend: BaseLoRABackend = lora_backend
+        self.enable_zero_copy_load: bool = enable_zero_copy_load
         self.scaling: float = self.config.lora_alpha / self.config.r
 
         self.layers: List[LoRALayer] = nn.ModuleList(
@@ -72,7 +75,9 @@ class LoRAAdapter(nn.Module):
         )
 
         self.embedding_layers: Dict[str, torch.Tensor] = {}
+        self.pinned_embedding_layers: Dict[str, torch.Tensor] = {}
         self.added_tokens_embeddings: Dict[str, torch.Tensor] = {}
+        self.pinned_added_tokens_embeddings: Dict[str, torch.Tensor] = {}
 
     def initialize_weights(self):
         model_path = self.config.path
@@ -87,16 +92,21 @@ class LoRAAdapter(nn.Module):
         ):
             self._process_weight(name, loaded_weight)
 
-        self._normalize_weights()
+        if not self.enable_zero_copy_load:
+            self._normalize_weights()
 
     def initialize_weights_from_tensors(self, tensors: Dict[str, torch.Tensor]):
         for name, tensor in tensors.items():
             self._process_weight(name, tensor)
 
-        self._normalize_weights()
+        if not self.enable_zero_copy_load:
+            self._normalize_weights()
 
     def _process_weight(self, name: str, loaded_weight: torch.Tensor):
         from sglang.srt.lora.utils import get_normalized_target_modules
+
+        if loaded_weight.device.type != "cpu":
+            loaded_weight = loaded_weight.cpu()
 
         normalized_target_modules = get_normalized_target_modules(
             self.config.target_modules
@@ -109,7 +119,7 @@ class LoRAAdapter(nn.Module):
 
         layer_id = get_layer_id(name)
         if layer_id is not None:
-            self.layers[layer_id].weights[name] = loaded_weight.cpu()
+            self.layers[layer_id].weights[name] = loaded_weight
         elif "embed_tokens" in name or "lm_head" in name:
             # Check if this module is declared in target_modules before loading.
             # When normalized_target_modules is {"all"} (e.g. target_modules was
@@ -120,14 +130,14 @@ class LoRAAdapter(nn.Module):
                 "all" in normalized_target_modules
                 or module_name in normalized_target_modules
             ):
-                self.embedding_layers[name] = loaded_weight.cpu()
+                self.embedding_layers[name] = loaded_weight
             else:
                 logger.debug(
                     f"Skipping {name} as '{module_name}' is not in adapter's target_modules: {self.config.target_modules}"
                 )
         elif "input_embeddings" in name or "output_embeddings" in name:
             # added/extra token emb
-            self.added_tokens_embeddings[name] = loaded_weight.cpu()
+            self.added_tokens_embeddings[name] = loaded_weight
             assert loaded_weight.shape[0] == self.config.lora_added_tokens_size, (
                 f"LoRA adapter {self.uid} has extra_vocab_size {self.config.extra_vocab_size} specified in the config, "
                 f"but the loaded weight has {loaded_weight.shape[0]} extra vocab size"
@@ -186,9 +196,6 @@ class LoRAAdapter(nn.Module):
             elif "qkv_proj" in weight_name:
                 # If qkv_proj is already stacked, we normalize it following the SGL convention.
                 qkv_name = weight_name
-                q_name = weight_name.replace("qkv_proj", "q_proj")
-                k_name = weight_name.replace("qkv_proj", "k_proj")
-                v_name = weight_name.replace("qkv_proj", "v_proj")
                 if "lora_A" in weight_name:
                     weights[qkv_name] = weights[qkv_name].repeat(3, 1)
                 # else: no-op as LoRA B weight is already stacked.

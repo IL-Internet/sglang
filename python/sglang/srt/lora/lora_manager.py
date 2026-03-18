@@ -75,6 +75,7 @@ class LoRAManager:
         self.enable_lora_overlap_loading: Optional[bool] = (
             server_args.enable_lora_overlap_loading
         )
+        self.enable_lora_zero_copy_load: bool = server_args.enable_lora_zero_copy_load
 
         # Store eviction policy from server args
         self.eviction_policy = server_args.lora_eviction_policy
@@ -477,12 +478,9 @@ class LoRAManager:
             self.base_hf_config,
             self.load_config,
             self.lora_backend,
+            enable_zero_copy_load=self.enable_lora_zero_copy_load,
         )
         lora_adapter.initialize_weights()
-
-        # If we want to overlap loading LoRA adapters with compute, they must be pinned in CPU memory
-        if self.enable_lora_overlap_loading:
-            lora_adapter.pin_weights_in_cpu()
 
         self.loras[lora_ref.lora_id] = lora_adapter
 
@@ -498,6 +496,7 @@ class LoRAManager:
             self.base_hf_config,
             self.load_config,
             self.lora_backend,
+            enable_zero_copy_load=self.enable_lora_zero_copy_load,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
         self.loras[lora_ref.lora_id] = lora_adapter
@@ -549,6 +548,7 @@ class LoRAManager:
             base_model=self.base_model,
             eviction_policy=self.eviction_policy,
             lora_added_tokens_size=self.lora_added_tokens_size,
+            enable_lora_overlap_loading=self.enable_lora_overlap_loading,
         )
 
         # Initializing memory pool with base model

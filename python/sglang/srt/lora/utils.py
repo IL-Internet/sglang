@@ -50,6 +50,27 @@ class LoRAType(Enum):
     LORA_B = 1
 
 
+def copy_weight_into_buffer(
+    buffer_view: torch.Tensor,
+    weight: torch.Tensor,
+) -> None:
+    """
+    Copy a LoRA weight tensor into a destination buffer.
+
+    When copying pinned CPU weights to a device buffer with a dtype mismatch,
+    performing the cast through ``copy_`` would do the conversion on the CPU.
+    Move to the destination device first and cast there instead.
+    """
+    if weight.dtype == buffer_view.dtype:
+        buffer_view.copy_(weight, non_blocking=True)
+        return
+
+    if weight.device.type == "cpu" and buffer_view.device.type != "cpu":
+        weight = weight.to(device=buffer_view.device, non_blocking=True)
+
+    buffer_view.copy_(weight.to(dtype=buffer_view.dtype), non_blocking=True)
+
+
 def get_hidden_dim(
     module_name: str,
     config: AutoConfig,
