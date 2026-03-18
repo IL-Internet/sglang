@@ -139,6 +139,12 @@ def normalize_base_url(host: str, port: int) -> str:
 class HttpResponse:
     def __init__(self, resp):
         self.resp = resp
+        self._body = None
+
+    def _read_body(self):
+        if self._body is None:
+            self._body = self.resp.read()
+        return self._body
 
     @cached_property
     def _body(self):

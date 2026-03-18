@@ -1,6 +1,8 @@
 import logging
 import os
 import shlex
+import signal
+import subprocess
 import time
 import warnings
 from urllib.parse import urlparse
@@ -18,6 +20,111 @@ from sglang.utils import wait_for_http_ready
 
 logger = logging.getLogger(__name__)
 
+# Default bootstrap port used by disaggregation servers
+DEFAULT_BOOTSTRAP_PORT = 8998
+
+
+def _kill_processes_on_port(port: int):
+    """Kill any processes listening on the given port.
+
+    Tries multiple methods (fuser, lsof, /proc/net/tcp) since CI containers
+    may not have all tools installed.
+    """
+    killed = False
+    methods_tried = []
+
+    # Method 1: fuser (commonly available on Linux, part of psmisc)
+    try:
+        result = subprocess.run(
+            ["fuser", "-k", f"{port}/tcp"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            logger.warning(f"Killed processes on port {port} via fuser")
+            killed = True
+        methods_tried.append("fuser:available")
+    except FileNotFoundError:
+        methods_tried.append("fuser:not_found")
+    except subprocess.TimeoutExpired:
+        methods_tried.append("fuser:timeout")
+
+    # Method 2: lsof
+    if not killed:
+        try:
+            result = subprocess.run(
+                ["lsof", "-ti", f"tcp:{port}"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            methods_tried.append("lsof:available")
+            if result.stdout.strip():
+                my_pid = os.getpid()
+                for pid_str in result.stdout.strip().split("\n"):
+                    try:
+                        pid = int(pid_str.strip())
+                        if pid == my_pid:
+                            continue  # Don't kill ourselves
+                        os.kill(pid, signal.SIGKILL)
+                        logger.warning(f"Killed stale process {pid} on port {port}")
+                        killed = True
+                    except (ValueError, ProcessLookupError, PermissionError):
+                        pass
+        except FileNotFoundError:
+            methods_tried.append("lsof:not_found")
+        except subprocess.TimeoutExpired:
+            methods_tried.append("lsof:timeout")
+
+    # Method 3: parse /proc/net/tcp (always available on Linux, no tools needed)
+    if not killed:
+        if not os.path.exists("/proc/net/tcp"):
+            methods_tried.append("/proc:not_available")
+        else:
+            methods_tried.append("/proc:available")
+            try:
+                hex_port = f"{port:04X}"
+                with open("/proc/net/tcp") as f:
+                    for line in f:
+                        fields = line.split()
+                        if len(fields) < 10:
+                            continue
+                        # fields[1] is local_address (hex_ip:hex_port)
+                        # fields[3] is state (0A = LISTEN)
+                        if fields[3] == "0A" and fields[1].endswith(f":{hex_port}"):
+                            # inode is fields[9], find pid via /proc/*/fd
+                            inode = fields[9]
+                            for pid_dir in os.listdir("/proc"):
+                                if not pid_dir.isdigit():
+                                    continue
+                                fd_dir = f"/proc/{pid_dir}/fd"
+                                try:
+                                    for fd in os.listdir(fd_dir):
+                                        link = os.readlink(f"{fd_dir}/{fd}")
+                                        if f"socket:[{inode}]" in link:
+                                            pid = int(pid_dir)
+                                            if pid == os.getpid():
+                                                break  # Don't kill ourselves
+                                            os.kill(pid, signal.SIGKILL)
+                                            logger.warning(
+                                                f"Killed stale process {pid} on port {port} via /proc"
+                                            )
+                                            killed = True
+                                            break
+                                except (OSError, PermissionError):
+                                    continue
+            except (OSError, PermissionError) as e:
+                methods_tried.append(f"/proc:error({e})")
+
+    if killed:
+        time.sleep(1)  # Give the OS time to release the port
+
+    logger.warning(
+        f"_kill_processes_on_port({port}): killed={killed}, methods=[{', '.join(methods_tried)}]"
+    )
+    return killed
+
 
 class PDDisaggregationServerBase(CustomTestCase):
     @classmethod
@@ -33,6 +140,14 @@ class PDDisaggregationServerBase(CustomTestCase):
         cls.lb_url = f"http://{cls.base_host}:{cls.lb_port}"
         print(f"{cls.base_host=} {cls.lb_port=} {cls.prefill_port=} {cls.decode_port=}")
         cls.process_lb, cls.process_decode, cls.process_prefill = None, None, None
+
+        # Kill any stale processes on ports used by disaggregation tests.
+        # This prevents stale bootstrap/server processes from previous CI runs
+        # from interfering with new tests (causes page_size mismatch errors).
+        _kill_processes_on_port(DEFAULT_BOOTSTRAP_PORT)
+        _kill_processes_on_port(int(cls.prefill_port))
+        _kill_processes_on_port(int(cls.decode_port))
+        _kill_processes_on_port(int(cls.lb_port))
 
         # config transfer backend and rdma devices
         if is_in_ci():
@@ -88,6 +203,10 @@ class PDDisaggregationServerBase(CustomTestCase):
                     kill_process_tree(process.pid)
                 except Exception as e:
                     print(f"Error killing process {process.pid}: {e}")
+
+        # Kill any remaining processes on the bootstrap port to prevent
+        # stale bootstrap servers from interfering with subsequent tests
+        _kill_processes_on_port(DEFAULT_BOOTSTRAP_PORT)
 
         # wait for 5 seconds
         time.sleep(5)
