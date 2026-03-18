@@ -96,6 +96,9 @@ def diffusion_server(case: DiffusionTestCase) -> ServerContext:
     if server_args.lora_path:
         extra_args += f" --lora-path {server_args.lora_path}"
 
+    if server_args.pipeline_class_name:
+        extra_args += f" --pipeline-class-name {server_args.pipeline_class_name}"
+
     # default warmup
     extra_args += f" --warmup"
 

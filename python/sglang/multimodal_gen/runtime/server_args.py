@@ -524,6 +524,16 @@ class ServerArgs:
                 "(e.g. 'Qwen-Image' for 'Qwen/Qwen-Image')."
             ),
         )
+        parser.add_argument(
+            "--pipeline-class-name",
+            type=str,
+            default=ServerArgs.pipeline_class_name,
+            help=(
+                "Override the pipeline class from model_index.json. "
+                "Use to select an alternative pipeline for the same model weights "
+                "(e.g. 'Flux2KleinKVCachePipeline' for FLUX.2-klein-9b-kv)."
+            ),
+        )
         # attention
         parser.add_argument(
             "--attention-backend",
