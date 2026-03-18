@@ -165,6 +165,12 @@ class LlavaBaseForCausalLM(nn.Module):
             # Embed text inputs
             input_embeds = self.language_model.model.embed_tokens(input_ids)
 
+            # Skip vision processing if no mm_inputs (e.g., during PCG warmup)
+            if image_inputs is None:
+                return self.language_model(
+                    input_ids, positions, forward_batch, input_embeds=input_embeds
+                )
+
             # Got List[List[str]] extend it to List[str]
             # The length of the List should be equal to batch size
             modalities_list = []
