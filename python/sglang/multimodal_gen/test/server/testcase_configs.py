@@ -198,7 +198,6 @@ class DiffusionServerArgs:
     dit_offload_prefetch_size: int | float | None = None
     enable_cache_dit: bool = False
     text_encoder_cpu_offload: bool = False
-    pipeline_class_name: str | None = None
 
     extras: list[str] = field(default_factory=lambda: [])
 
@@ -927,7 +926,7 @@ TWO_GPU_CASES_B = [
         DiffusionServerArgs(
             model_path="black-forest-labs/FLUX.2-klein-9b-kv",
             modality="image",
-            pipeline_class_name="Flux2KleinKVCachePipeline",
+            extras=["--pipeline-class-name", "Flux2KleinKVCachePipeline"],
         ),
         TI2I_sampling_params,
     ),
