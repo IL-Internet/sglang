@@ -153,6 +153,7 @@ class TestVLMEncoderDP(CustomTestCase):
                     str(self.parsed_args.mem_fraction_static),  # Use class variable
                     "--log-level",
                     log_level,
+                    "--enforce-piecewise-cuda-graph",
                 ],
                 env=process_env,
                 return_stdout_stderr=(

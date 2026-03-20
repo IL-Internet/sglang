@@ -64,6 +64,7 @@ class TestQwen2VLContextLengthServer(CustomTestCase):
                 "300",
                 "--cuda-graph-max-bs",
                 "4",
+                "--enforce-piecewise-cuda-graph",
             ],
         )
         cls.base_url += "/v1"
