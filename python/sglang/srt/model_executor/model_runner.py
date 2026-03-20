@@ -263,8 +263,7 @@ def resolve_language_model(model: nn.Module) -> nn.Module:
 
 
 def _find_transformer_layers(model: nn.Module):
-    """Walk common VLM/LLM model patterns to find the nn.ModuleList of transformer layers.
-    """
+    """Walk common VLM/LLM model patterns to find the nn.ModuleList of transformer layers."""
     # Pattern A: model.language_model.model.layers
     #   e.g. Gemma3ForConditionalGeneration, LlavaForConditionalGeneration,
     #        KimiVLForConditionalGeneration, DeepseekVL2ForCausalLM
@@ -2392,7 +2391,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
         # Preserve self.model.model for resolve_language_model compatibility
         if not hasattr(self.model, "model"):
-            self.model.model = language_model.model if hasattr(language_model, "model") else language_model
+            self.model.model = (
+                language_model.model
+                if hasattr(language_model, "model")
+                else language_model
+            )
 
         self.attention_layers = []
         self.moe_layers = []

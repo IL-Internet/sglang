@@ -31,7 +31,11 @@ AUDIO_BIRD_SONG_URL = "https://raw.githubusercontent.com/sgl-project/sgl-test-fi
 class TestOpenAIMLLMServerBase(CustomTestCase):
     model: str
     extra_args: list = []
-    fixed_args: list = ["--trust-remote-code", "--enable-multimodal", "--enforce-piecewise-cuda-graph"]
+    fixed_args: list = [
+        "--trust-remote-code",
+        "--enable-multimodal",
+        "--enforce-piecewise-cuda-graph",
+    ]
     trust_remote_code: bool = True
 
     @classmethod

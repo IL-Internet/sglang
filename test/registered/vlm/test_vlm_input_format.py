@@ -80,7 +80,6 @@ class VLMInputTestBase:
             disable_cuda_graph=True,
             trust_remote_code=True,
             enforce_piecewise_cuda_graph=True,
-            
         )
 
     def tearDown(self):
