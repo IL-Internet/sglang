@@ -1276,7 +1276,7 @@
         },
         "fastwan2_2_ti2v_5b": {
             "stages_ms": {
-                "InputValidationStage": 300.0,
+                "InputValidationStage": 300.00,
                 "TextEncodingStage": 843.86,
                 "TimestepPreparationStage": 58.66,
                 "LatentPreparationStage": 28.55,
@@ -1369,7 +1369,7 @@
                 "39": 1599.78
             },
             "expected_e2e_ms": 123182.9887,
-            "expected_avg_denoise_ms": 2831.0,
+            "expected_avg_denoise_ms": 2831.00,
             "expected_median_denoise_ms": 1600.09
         },
         "turbo_wan2_2_i2v_a14b_2gpu": {
@@ -1386,7 +1386,7 @@
             "denoise_step_ms": {
                 "0": 3042.56,
                 "1": 485.88,
-                "2": 721.2,
+                "2": 721.20,
                 "3": 475.58
             },
             "expected_e2e_ms": 11605.97,
@@ -1985,6 +1985,33 @@
             "expected_e2e_ms": 2103.05,
             "expected_avg_denoise_ms": 173.83,
             "expected_median_denoise_ms": 178.08
+        },
+        "qwen_image_t2i_cache_dit_config_diffusers_1gpu": {
+            "stages_ms": {
+                "DiffusersExecutionStage": 5070.86
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 5079.29,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0
+        },
+        "qwen_image_t2i_cache_dit_scm_config_diffusers_1gpu": {
+            "stages_ms": {
+                "DiffusersExecutionStage": 6160.17
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 6170.56,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0
+        },
+        "qwen_image_t2i_cache_dit_config_diffusers_2gpu": {
+            "stages_ms": {
+                "DiffusersExecutionStage": 6981.05
+            },
+            "denoise_step_ms": {},
+            "expected_e2e_ms": 6983.64,
+            "expected_avg_denoise_ms": 0.0,
+            "expected_median_denoise_ms": 0.0
         },
         "hunyuan3d_shape_gen": {
             "stages_ms": {
