@@ -37,7 +37,7 @@ class TestTimeFuncLatencyDecoratorDisabled(unittest.TestCase):
         async def async_add(a, b):
             return a + b
 
-        result = asyncio.get_event_loop().run_until_complete(async_add(3, 4))
+        result = asyncio.run(async_add(3, 4))
         self.assertEqual(result, 7)
 
     def test_async_preserves_function_name(self):
@@ -78,7 +78,7 @@ class TestTimeFuncLatencyDecoratorDisabled(unittest.TestCase):
             raise RuntimeError("async error")
 
         with self.assertRaises(RuntimeError) as ctx:
-            asyncio.get_event_loop().run_until_complete(async_fail())
+            asyncio.run(async_fail())
         self.assertEqual(str(ctx.exception), "async error")
 
     def test_kwargs_forwarding(self):
@@ -96,22 +96,21 @@ class TestTimeFuncLatencyDecoratorEnabled(unittest.TestCase):
 
     def setUp(self):
         """Set up mock Histogram for testing metric observation."""
-        import sglang.srt.observability.func_timer as ft_module
-
-        self.original_enable = ft_module.enable_metrics
-        self.original_latency = ft_module.FUNC_LATENCY
-
-        ft_module.enable_metrics = True
         self.mock_histogram = MagicMock()
         self.mock_labels = MagicMock()
         self.mock_histogram.labels.return_value = self.mock_labels
-        ft_module.FUNC_LATENCY = self.mock_histogram
 
-    def tearDown(self):
-        import sglang.srt.observability.func_timer as ft_module
-
-        ft_module.enable_metrics = self.original_enable
-        ft_module.FUNC_LATENCY = self.original_latency
+        patcher_enable = patch(
+            "sglang.srt.observability.func_timer.enable_metrics", True
+        )
+        patcher_latency = patch(
+            "sglang.srt.observability.func_timer.FUNC_LATENCY",
+            self.mock_histogram,
+        )
+        patcher_enable.start()
+        patcher_latency.start()
+        self.addCleanup(patcher_enable.stop)
+        self.addCleanup(patcher_latency.stop)
 
     def test_sync_records_latency(self):
         """Sync function should record latency when metrics are enabled."""
@@ -136,7 +135,7 @@ class TestTimeFuncLatencyDecoratorEnabled(unittest.TestCase):
             await asyncio.sleep(0.05)
             return "async_done"
 
-        result = asyncio.get_event_loop().run_until_complete(async_slow())
+        result = asyncio.run(async_slow())
         self.assertEqual(result, "async_done")
         self.mock_histogram.labels.assert_called_with(name="async_slow")
         self.mock_labels.observe.assert_called_once()
