@@ -236,14 +236,11 @@ class DraftBackendFactory:
 
     def _create_fa4_prefill_backend(self):
         from sglang.srt.layers.attention.flashattention_backend import (
-            FlashAttentionMultiStepBackend,
+            FlashAttentionBackend,
         )
 
-        return FlashAttentionMultiStepBackend(
-            self.draft_model_runner,
-            self.topk,
-            self.speculative_num_steps,
-            fa_impl_ver=4,
+        return FlashAttentionBackend(
+            self.draft_model_runner, skip_prefill=False, fa_impl_ver=4
         )
 
     def _create_trtllm_mha_prefill_backend(self):
