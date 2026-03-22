@@ -10,6 +10,10 @@ from sglang.srt.distributed import (
     get_moe_expert_parallel_world_size,
     get_moe_tensor_parallel_rank,
     get_moe_tensor_parallel_world_size,
+    get_tp_group,
+)
+from sglang.srt.distributed.device_communicators.flashinfer_utils import (
+    create_mnnvl_comm_backend,
 )
 from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.custom_op import register_custom_op
@@ -43,7 +47,29 @@ if is_flashinfer_available():
 
 
 def is_flashinfer_allreduce_unavailable() -> bool:
-    return _flashinfer_allreduce_unavailable
+    return _flashinfer_allreduce_unavailable or (
+        _workspace_manager is not None
+        and getattr(_workspace_manager, "disabled", False)
+    )
+
+
+def _get_flashinfer_allreduce_backend() -> str:
+    try:
+        from sglang.srt.server_args import get_global_server_args
+
+        return get_global_server_args().flashinfer_allreduce_backend
+    except Exception:
+        return "auto"
+
+
+def _create_mnnvl_comm_backend():
+    try:
+        tp_group = get_tp_group().cpu_group
+    except Exception as e:
+        logger.debug(f"Failed to fetch TP process group for mnnvl backend: {e}")
+        return None
+
+    return create_mnnvl_comm_backend(tp_group)
 
 
 class FlashInferWorkspaceManager:
@@ -54,10 +80,15 @@ class FlashInferWorkspaceManager:
         self.max_token_num = None
         self.hidden_dim = None
         self.dtype = None
+        self.backend = None
+        self.resolved_backend = None
+        self.force_oneshot_support = False
         self.initialized = False
+        self.disabled = False
 
     def initialize(
         self,
+        backend: str,
         world_size: int,
         rank: int,
         max_token_num: int,
@@ -66,6 +97,9 @@ class FlashInferWorkspaceManager:
         use_oneshot: Optional[bool] = None,
     ):
         """Initialize workspace"""
+        if self.disabled:
+            return
+
         if _flashinfer_comm is None:
             logger.warning(
                 "FlashInfer comm not available, skipping workspace initialization"
@@ -74,8 +108,8 @@ class FlashInferWorkspaceManager:
 
         self.cleanup()
         try:
-            self.workspace = _flashinfer_comm.create_allreduce_fusion_workspace(
-                backend="trtllm",
+            workspace_kwargs = dict(
+                backend=backend,
                 world_size=world_size,
                 rank=rank,
                 max_token_num=max_token_num,
@@ -83,15 +117,29 @@ class FlashInferWorkspaceManager:
                 dtype=dtype,
                 force_oneshot_support=bool(use_oneshot),
             )
+
+            if backend in ("auto", "mnnvl"):
+                comm_backend = _create_mnnvl_comm_backend()
+                if comm_backend is not None:
+                    workspace_kwargs["comm_backend"] = comm_backend
+                else:
+                    logger.warning(
+                        "Could not initialize mnnvl comm backend from torch.distributed. "
+                        "FlashInfer will fall back to default comm backend behavior."
+                    )
+
+            self.workspace = _flashinfer_comm.create_allreduce_fusion_workspace(
+                **workspace_kwargs
+            )
         except Exception as e:
-            global _flashinfer_allreduce_unavailable
-            _flashinfer_allreduce_unavailable = True
             logger.warning(
-                f"Failed to initialize FlashInfer workspace: {e}. "
-                "Disabling flashinfer allreduce fusion permanently."
+                "Failed to initialize FlashInfer workspace: %s. "
+                "Disabling FlashInfer allreduce fusion for this run.",
+                e,
             )
             self.workspace = None
             self.initialized = False
+            self.disabled = True
             return
 
         self.world_size = world_size
@@ -99,12 +147,16 @@ class FlashInferWorkspaceManager:
         self.max_token_num = max_token_num
         self.hidden_dim = hidden_dim
         self.dtype = dtype
+        self.backend = backend
+        self.resolved_backend = getattr(self.workspace, "backend", backend)
+        self.force_oneshot_support = bool(use_oneshot)
         self.initialized = True
+        self.disabled = False
 
-        backend = getattr(self.workspace, "backend", "unknown")
         logger.info(
             f"FlashInfer workspace initialized for rank {rank}, "
-            f"world_size {world_size}, backend {backend}"
+            f"world_size {world_size}, backend {self.resolved_backend} "
+            f"(requested: {backend})"
         )
 
     def is_buffer_size_sufficient(
@@ -116,17 +168,32 @@ class FlashInferWorkspaceManager:
     ) -> bool:
         if not self.initialized or self.workspace is None:
             return False
-        try:
-            return self.workspace.is_buffer_size_sufficient(
-                tp_size=self.world_size,
-                num_tokens=token_num,
-                hidden_dim=hidden_dim,
-                dtype=dtype,
-                use_oneshot=use_oneshot,
-            )
-        except Exception as e:
-            logger.debug(f"FlashInfer workspace size check failed: {e}")
+        if hidden_dim != self.hidden_dim or dtype != self.dtype:
             return False
+        if token_num > self.max_token_num:
+            return False
+        if bool(use_oneshot) and not self.force_oneshot_support:
+            return False
+        # Avoid expensive/unstable backend checks on mnnvl which can trigger
+        # repeated workspace churn during graph capture.
+        if self.resolved_backend == "trtllm" and hasattr(
+            self.workspace, "is_buffer_size_sufficient"
+        ):
+            try:
+                return self.workspace.is_buffer_size_sufficient(
+                    tp_size=self.world_size,
+                    num_tokens=token_num,
+                    hidden_dim=hidden_dim,
+                    dtype=dtype,
+                    use_oneshot=use_oneshot,
+                )
+            except Exception as e:
+                logger.debug(
+                    "FlashInfer workspace internal size check failed; keeping current "
+                    "workspace to avoid repeated reinitialization: %s",
+                    e,
+                )
+        return True
 
     def cleanup(self):
         """Clean up workspace"""
@@ -143,6 +210,9 @@ class FlashInferWorkspaceManager:
                 self.max_token_num = None
                 self.hidden_dim = None
                 self.dtype = None
+                self.backend = None
+                self.resolved_backend = None
+                self.force_oneshot_support = False
 
 
 _workspace_manager = FlashInferWorkspaceManager()
@@ -161,6 +231,8 @@ def ensure_workspace_initialized(
         return False
 
     if not is_flashinfer_available() or _flashinfer_comm is None:
+        return False
+    if _workspace_manager.disabled:
         return False
 
     if use_attn_tp_group:
@@ -181,11 +253,13 @@ def ensure_workspace_initialized(
         return False
 
     token_num = token_num or max_token_num
+    backend = _get_flashinfer_allreduce_backend()
 
     if (
         not _workspace_manager.initialized
         or _workspace_manager.world_size != world_size
         or _workspace_manager.rank != rank
+        or _workspace_manager.backend != backend
         or not _workspace_manager.is_buffer_size_sufficient(
             token_num=token_num,
             hidden_dim=hidden_dim,
@@ -194,6 +268,7 @@ def ensure_workspace_initialized(
         )
     ):
         _workspace_manager.initialize(
+            backend=backend,
             world_size=world_size,
             rank=rank,
             max_token_num=max_token_num,
