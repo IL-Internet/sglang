@@ -429,7 +429,8 @@ class Engine(EngineBase):
 
     def encode(
         self,
-        prompt: Union[str, List[str], List[Dict], List[List[Dict]]],
+        prompt: Optional[Union[str, List[str], List[Dict], List[List[Dict]]]] = None,
+        input_ids: Optional[Union[List[List[int]], List[int]]] = None,
         image_data: Optional[MultimodalDataInputFormat] = None,
         audio_data: Optional[MultimodalDataInputFormat] = None,
         video_data: Optional[MultimodalDataInputFormat] = None,
@@ -437,13 +438,19 @@ class Engine(EngineBase):
         lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None,
         external_trace_header: Optional[Dict] = None,
         rid: Optional[Union[List[str], str]] = None,
+        embed_override_token_id: Optional[int] = None,
+        embed_overrides: Optional[List[List[float]]] = None,
     ) -> Dict:
         """
         The arguments of this function is the same as `sglang/srt/managers/io_struct.py::EmbeddingReqInput`.
         Please refer to `EmbeddingReqInput` for the documentation.
+
+        Either ``prompt`` (text) or ``input_ids`` (pre-tokenized token IDs)
+        must be provided, but not both.
         """
         obj = EmbeddingReqInput(
             text=prompt,
+            input_ids=input_ids,
             image_data=image_data,
             audio_data=audio_data,
             video_data=video_data,
@@ -451,6 +458,8 @@ class Engine(EngineBase):
             lora_path=lora_path,
             external_trace_header=external_trace_header,
             rid=rid,
+            embed_override_token_id=embed_override_token_id,
+            embed_overrides=embed_overrides,
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
         ret = self.loop.run_until_complete(generator.__anext__())
@@ -458,7 +467,8 @@ class Engine(EngineBase):
 
     async def async_encode(
         self,
-        prompt: Union[str, List[str], List[Dict], List[List[Dict]]],
+        prompt: Optional[Union[str, List[str], List[Dict], List[List[Dict]]]] = None,
+        input_ids: Optional[Union[List[List[int]], List[int]]] = None,
         image_data: Optional[MultimodalDataInputFormat] = None,
         audio_data: Optional[MultimodalDataInputFormat] = None,
         video_data: Optional[MultimodalDataInputFormat] = None,
@@ -466,6 +476,8 @@ class Engine(EngineBase):
         lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None,
         external_trace_header: Optional[Dict] = None,
         rid: Optional[Union[List[str], str]] = None,
+        embed_override_token_id: Optional[int] = None,
+        embed_overrides: Optional[List[List[float]]] = None,
     ) -> Dict:
         """
         Asynchronous version of encode method.
@@ -475,6 +487,7 @@ class Engine(EngineBase):
         """
         obj = EmbeddingReqInput(
             text=prompt,
+            input_ids=input_ids,
             image_data=image_data,
             audio_data=audio_data,
             video_data=video_data,
@@ -482,6 +495,8 @@ class Engine(EngineBase):
             lora_path=lora_path,
             external_trace_header=external_trace_header,
             rid=rid,
+            embed_override_token_id=embed_override_token_id,
+            embed_overrides=embed_overrides,
         )
         generator = self.tokenizer_manager.generate_request(obj, None)
         return await generator.__anext__()
@@ -1024,6 +1039,8 @@ class Engine(EngineBase):
         label_token_ids: Optional[List[int]] = None,
         apply_softmax: bool = False,
         item_first: bool = False,
+        embed_override_token_id: Optional[int] = None,
+        embed_overrides: Optional[List[List[float]]] = None,
     ) -> ScoreResult:
         """
         Score the probability of specified token IDs appearing after the given (query + item) pair. For example:
@@ -1047,6 +1064,8 @@ class Engine(EngineBase):
             label_token_ids: List of token IDs to compute probabilities for. If None, no token probabilities will be computed.
             apply_softmax: Whether to normalize probabilities using softmax.
             item_first: If True, prepend items to query. Otherwise append items to query.
+            embed_override_token_id: Token ID marking placeholder positions for embedding overrides.
+            embed_overrides: List of embedding vectors, one per occurrence of embed_override_token_id.
 
         Returns:
             ScoreResult with:
@@ -1064,6 +1083,8 @@ class Engine(EngineBase):
                 label_token_ids=label_token_ids,
                 apply_softmax=apply_softmax,
                 item_first=item_first,
+                embed_override_token_id=embed_override_token_id,
+                embed_overrides=embed_overrides,
                 request=None,
             )
         )
@@ -1075,6 +1096,8 @@ class Engine(EngineBase):
         label_token_ids: Optional[List[int]] = None,
         apply_softmax: bool = False,
         item_first: bool = False,
+        embed_override_token_id: Optional[int] = None,
+        embed_overrides: Optional[List[List[float]]] = None,
     ) -> ScoreResult:
         """
         Asynchronous version of score method.
@@ -1087,6 +1110,8 @@ class Engine(EngineBase):
             label_token_ids=label_token_ids,
             apply_softmax=apply_softmax,
             item_first=item_first,
+            embed_override_token_id=embed_override_token_id,
+            embed_overrides=embed_overrides,
             request=None,
         )
 

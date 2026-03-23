@@ -28,6 +28,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 import torch
 
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.managers.embed_types import (
+    TokenEmbeddingOverrides,
+)
 from sglang.srt.managers.schedule_batch import BaseFinishReason, Modality
 from sglang.srt.multimodal.mm_utils import has_valid_data
 from sglang.srt.observability.req_time_stats import (
@@ -127,6 +130,11 @@ class GenerateReqInput(BaseReq):
     input_ids: Optional[Union[List[List[int]], List[int]]] = None
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
+    # Token embedding overrides: replace model embeddings at positions where
+    # embed_override_token_id appears in the tokenized input. Include placeholder
+    # text that tokenizes to this token ID; positions are resolved after tokenization.
+    embed_override_token_id: Optional[int] = None
+    embed_overrides: Optional[List[List[float]]] = None
     # The image input. It can be an image instance, file name, URL, or base64 encoded string.
     # Can be formatted as:
     # - Single image for a single request
@@ -287,6 +295,25 @@ class GenerateReqInput(BaseReq):
         ):
             raise ValueError(
                 "Either text, input_ids or input_embeds should be provided."
+            )
+
+        # embed_overrides validation
+        if self.embed_overrides is not None:
+            if self.embed_override_token_id is None:
+                raise ValueError(
+                    "embed_override_token_id must be provided when embed_overrides is set."
+                )
+            if (
+                self.input_ids is None
+                and self.text is None
+                and self.input_embeds is None
+            ):
+                raise ValueError(
+                    "embed_overrides requires input_ids (or text) or input_embeds to be provided."
+                )
+        if self.embed_override_token_id is not None and self.embed_overrides is None:
+            raise ValueError(
+                "embed_overrides must be provided when embed_override_token_id is set."
             )
 
     def _determine_batch_size(self):
@@ -595,6 +622,8 @@ class GenerateReqInput(BaseReq):
             input_embeds=(
                 self.input_embeds[i] if self.input_embeds is not None else None
             ),
+            embed_override_token_id=self.embed_override_token_id,
+            embed_overrides=self.embed_overrides,
             image_data=self.image_data[i],
             video_data=self.video_data[i],
             audio_data=self.audio_data[i],
@@ -687,6 +716,9 @@ class TokenizedGenerateReqInput(BaseReq):
     # The input embeds
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
 
+    # Token embedding overrides for sparse replacement at specific positions
+    embed_overrides: Optional[TokenEmbeddingOverrides] = None
+
     # Session info for continual prompting
     session_params: Optional[SessionParams] = None
 
@@ -774,6 +806,11 @@ class EmbeddingReqInput(BaseReq):
     sampling_params: Optional[Union[List[Dict], Dict]] = None
     # Dummy input embeds for compatibility
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
+    # Token embedding overrides: replace model embeddings at positions where
+    # embed_override_token_id appears in the tokenized input. Include placeholder
+    # text that tokenizes to this token ID; positions are resolved after tokenization.
+    embed_override_token_id: Optional[int] = None
+    embed_overrides: Optional[List[List[float]]] = None
     # Whether to log metrics for this request (e.g. health_generate calls do not log metrics)
     log_metrics: bool = True
     # The modalities of the image data [image, multi-images, video]
@@ -810,6 +847,16 @@ class EmbeddingReqInput(BaseReq):
         # text and input_ids cannot be provided at the same time
         if self.text is not None and self.input_ids is not None:
             raise ValueError("text and input_ids cannot be provided at the same time")
+
+        # embed_overrides validation
+        if self.embed_overrides is not None and self.embed_override_token_id is None:
+            raise ValueError(
+                "embed_override_token_id must be provided when embed_overrides is set."
+            )
+        if self.embed_override_token_id is not None and self.embed_overrides is None:
+            raise ValueError(
+                "embed_overrides must be provided when embed_override_token_id is set."
+            )
 
         # Derive the batch size
         self.batch_size = 0
@@ -877,6 +924,8 @@ class EmbeddingReqInput(BaseReq):
         if self.is_cross_encoder_request:
             return EmbeddingReqInput(
                 text=[self.text[i]] if self.text is not None else None,
+                embed_override_token_id=self.embed_override_token_id,
+                embed_overrides=self.embed_overrides,
                 sampling_params=self.sampling_params[i],
                 rid=self.rid[i],
                 lora_path=self.lora_path[i] if self.lora_path is not None else None,
@@ -888,6 +937,8 @@ class EmbeddingReqInput(BaseReq):
         return EmbeddingReqInput(
             text=self.text[i] if self.text is not None else None,
             input_ids=self.input_ids[i] if self.input_ids is not None else None,
+            embed_override_token_id=self.embed_override_token_id,
+            embed_overrides=self.embed_overrides,
             image_data=self.image_data[i] if self.image_data is not None else None,
             audio_data=self.audio_data[i] if self.audio_data is not None else None,
             video_data=self.video_data[i] if self.video_data is not None else None,
@@ -914,6 +965,8 @@ class TokenizedEmbeddingReqInput(BaseReq):
     token_type_ids: List[int]
     # Dummy sampling params for compatibility
     sampling_params: SamplingParams
+    # Token embedding overrides for sparse replacement at specific positions
+    embed_overrides: Optional[TokenEmbeddingOverrides] = None
     # For DP routing
     routed_dp_rank: Optional[int] = None
     # Priority for the request

@@ -59,6 +59,7 @@ from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
+from sglang.srt.managers.embed_types import TokenEmbeddingOverrides
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, MatchPrefixParams
 from sglang.srt.mem_cache.common import (
@@ -502,6 +503,7 @@ class Req(ReqDllmMixin):
         origin_input_ids_unpadded: Optional[Tuple[int]] = None,
         lora_id: Optional[str] = None,
         input_embeds: Optional[List[List[float]]] = None,
+        embed_overrides: Optional[TokenEmbeddingOverrides] = None,
         token_type_ids: List[int] = None,
         session: Optional[Session] = None,
         custom_logit_processor: Optional[str] = None,
@@ -541,6 +543,7 @@ class Req(ReqDllmMixin):
         self.fill_ids = []
         self.session = session
         self.input_embeds = input_embeds
+        self.embed_overrides = embed_overrides
 
         # For req-level memory management
         self.kv_committed_len = 0
@@ -1248,6 +1251,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Batched arguments to model runner
     input_ids: torch.Tensor = None  # shape: [b], int64
     input_embeds: torch.Tensor = None  # shape: [b, hidden_size], float32
+    # Stacked embeddings tensor for token override at specific positions.
+    # Shape: [total_overrides, hidden_dim]. None if no overrides.
+    embed_override_embeds: Optional[torch.Tensor] = None
+    # Absolute position indices for token override.
+    # Shape: [total_overrides]. None if no overrides.
+    embed_override_positions: Optional[torch.Tensor] = None
     ne_token_table: torch.Tensor = None
     token_type_ids: torch.Tensor = None  # shape: [b], int64
     req_pool_indices: torch.Tensor = None  # shape: [b], int64
@@ -1448,7 +1457,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Reassign
         self.input_ids = torch.tensor(
-            sum(input_ids, []), dtype=torch.int64, pin_memory=_pin
+            list(chain.from_iterable(input_ids)), dtype=torch.int64, pin_memory=_pin
         ).to(self.device, non_blocking=True)
         self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
             self.device, non_blocking=True
@@ -1517,7 +1526,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         token_type_ids_tensor = None
         if len(token_type_ids) > 0:
             token_type_ids_tensor = torch.tensor(
-                sum(token_type_ids, []), dtype=torch.int64, pin_memory=_pin
+                list(chain.from_iterable(token_type_ids)),
+                dtype=torch.int64,
+                pin_memory=_pin,
             ).to(self.device, non_blocking=True)
 
         # Set batch fields needed by alloc_for_extend
@@ -1539,6 +1550,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         mamba_track_mask_cpu = []
         mamba_track_indices_cpu = []
         mamba_track_seqlens_cpu = []
+        # Accumulate token embedding overrides across requests
+        all_override_embeds: List[torch.Tensor] = []
+        all_override_positions: List[torch.Tensor] = []
+        has_embed_overrides = False
+        uses_pinned_memory = False
+
+        input_id_lens = [len(r.fill_ids[len(r.prefix_indices) :]) for r in reqs]
+        input_id_pointer = 0
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.req_pool_idx = req_pool_indices[i]
@@ -1558,6 +1577,22 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     req.input_embeds[pre_len : pre_len + req.extend_input_len]
                 )
 
+            # Accumulate embed_overrides and compute absolute positions.
+            # Chunked prefill is rejected at request time, so all positions are valid.
+            if req.embed_overrides is not None:
+                has_embed_overrides = True
+
+                embeds = req.embed_overrides.embeds  # [N, hidden_dim]
+                positions = req.embed_overrides.positions  # [N] tensor
+
+                # Convert to absolute positions in the concatenated batch tensor
+                abs_positions = input_id_pointer + positions
+
+                all_override_embeds.append(embeds)
+                all_override_positions.append(abs_positions)
+                uses_pinned_memory = uses_pinned_memory or req.embed_overrides.is_pinned
+
+            input_id_pointer += input_id_lens[i]
             multimodal_inputs.append(req.multimodal_inputs)
 
             # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
@@ -1664,6 +1699,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             if input_embeds
             else None
         )
+
+        # Concatenate embed overrides across requests into single tensors
+        if has_embed_overrides:
+            # Skip cat for single-tensor case (common at high QPS) to preserve
+            # pinned memory and avoid an extra allocation.
+            if len(all_override_embeds) == 1:
+                cat_embeds = all_override_embeds[0]
+                cat_positions = all_override_positions[0]
+            else:
+                cat_embeds = torch.cat(all_override_embeds, dim=0)
+                cat_positions = torch.cat(all_override_positions, dim=0)
+            self.embed_override_embeds = cat_embeds.to(
+                device=self.device,
+                dtype=self.model_config.dtype,
+                non_blocking=uses_pinned_memory,
+            )
+            self.embed_override_positions = cat_positions.to(
+                device=self.device, non_blocking=uses_pinned_memory
+            )
+        else:
+            self.embed_override_embeds = None
+            self.embed_override_positions = None
+
         for mm_input in multimodal_inputs:
             if mm_input is None:
                 continue
@@ -2001,8 +2059,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.forward_mode = ForwardMode.DECODE
         bs = len(self.reqs)
         # Decode embeds the last output token via embed_tokens; clear the stale
-        # prefill-time tensor so it doesn't leak into ForwardBatch.
+        # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None
+        self.embed_override_embeds = None
+        self.embed_override_positions = None
 
         # Clear context parallel metadata - CP is only for prefill, not decode
         if hasattr(self, "attn_cp_metadata") and self.attn_cp_metadata is not None:
@@ -2301,6 +2361,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             lora_ids=[req.lora_id for req in self.reqs],
             sampling_info=self.sampling_info,
             input_embeds=self.input_embeds,
+            embed_override_embeds=self.embed_override_embeds,
+            embed_override_positions=self.embed_override_positions,
             ne_token_table=self.ne_token_table,
             token_type_ids=self.token_type_ids,
             spec_algorithm=self.spec_algorithm,
@@ -2483,6 +2545,10 @@ class ModelWorkerBatch:
 
     # The input Embeds
     input_embeds: Optional[torch.Tensor] = None
+
+    # Token embedding overrides: stacked tensors for sparse replacement
+    embed_override_embeds: Optional[torch.Tensor] = None
+    embed_override_positions: Optional[torch.Tensor] = None
 
     # token table for ngram embedding
     ne_token_table: Optional[torch.Tensor] = None

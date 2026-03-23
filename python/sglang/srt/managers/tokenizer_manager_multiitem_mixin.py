@@ -226,6 +226,8 @@ class TokenizerManagerMultiItemMixin:
         label_token_ids: Optional[List[int]] = None,
         apply_softmax: bool = False,
         item_first: bool = False,
+        embed_override_token_id: Optional[int] = None,
+        embed_overrides: Optional[List[List[float]]] = None,
         request: Optional[Any] = None,
     ) -> ScoreResult:
         """
@@ -284,6 +286,8 @@ class TokenizerManagerMultiItemMixin:
             logprob_start_len=0 if use_multi_item_scoring else -1,
             stream=False,
             sampling_params={"max_new_tokens": 0},
+            embed_override_token_id=embed_override_token_id,
+            embed_overrides=embed_overrides,
         )
 
         # Handle string or tokenized query/items

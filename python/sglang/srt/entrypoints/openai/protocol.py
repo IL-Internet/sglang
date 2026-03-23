@@ -941,6 +941,12 @@ class EmbeddingRequest(BaseModel):
     priority: Optional[int] = None
     # LoRA adapter path(s)
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
+    # Token embedding overrides: replace model embeddings at positions where
+    # embed_override_token_id appears in the tokenized input. Include placeholder text
+    # in `input` that tokenizes to this token ID; positions are resolved automatically.
+    # The i-th embedding vector replaces the i-th occurrence (in order).
+    embed_override_token_id: Optional[int] = None
+    embed_overrides: Optional[List[List[float]]] = None
 
 
 class EmbeddingObject(BaseModel):
@@ -1000,6 +1006,12 @@ class ScoringRequest(BaseModel):
     apply_softmax: bool = False
     item_first: bool = False
     model: str = DEFAULT_MODEL_NAME
+    # Token embedding overrides: replace model embeddings at positions where
+    # embed_override_token_id appears in the tokenized query. Include placeholder text
+    # in `query` that tokenizes to this token ID; positions are resolved automatically.
+    # The i-th embedding vector replaces the i-th occurrence (in order).
+    embed_override_token_id: Optional[int] = None
+    embed_overrides: Optional[List[List[float]]] = None
 
 
 class ScoringResponse(BaseModel):

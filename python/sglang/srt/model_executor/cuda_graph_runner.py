@@ -716,12 +716,15 @@ class CudaGraphRunner:
             else True
         )
 
+        is_embed_override_supported = forward_batch.embed_override_embeds is None
+
         return (
             is_bs_supported
             and is_encoder_lens_supported
             and is_tbo_supported
             and capture_hidden_mode_matches
             and is_ngram_supported
+            and is_embed_override_supported
         )
 
     def _init_profile_context_and_memory_record(self):

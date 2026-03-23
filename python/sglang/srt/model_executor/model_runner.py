@@ -275,6 +275,25 @@ class RankZeroFilter(logging.Filter):
         return True
 
 
+def _apply_embedding_overrides(
+    hidden_states: torch.Tensor,
+    embed_override_embeds: Optional[torch.Tensor],
+    embed_override_positions: Optional[torch.Tensor],
+) -> None:
+    """Override token embeddings in-place at pre-computed absolute positions.
+
+    Positions and embeddings are pre-computed in prepare_for_extend() as
+    single stacked tensors, so this is a single vectorized scatter.
+
+    Args:
+        hidden_states: The hidden states tensor to modify in-place.
+        embed_override_embeds: Stacked embeddings tensor of shape [N, hidden_dim].
+        embed_override_positions: Absolute position indices tensor of shape [N].
+    """
+    if embed_override_embeds is not None and embed_override_positions is not None:
+        hidden_states[embed_override_positions] = embed_override_embeds
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -2535,7 +2554,27 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         if self.support_pp:
             kwargs["pp_proxy_tensors"] = pp_proxy_tensors
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
+            input_embeds = forward_batch.input_embeds.bfloat16()
+        elif forward_batch.embed_override_embeds is not None:
+            # No input_embeds provided — compute base embeddings from input_ids.
+            if not hasattr(self.model, "get_input_embedding"):
+                raise RuntimeError(
+                    "embed_overrides requires the model to implement "
+                    "get_input_embedding(), but this model does not."
+                )
+            input_embeds = self.model.get_input_embedding(forward_batch.input_ids)
+        else:
+            input_embeds = None
+
+        if input_embeds is not None and forward_batch.embed_override_embeds is not None:
+            _apply_embedding_overrides(
+                hidden_states=input_embeds,
+                embed_override_embeds=forward_batch.embed_override_embeds,
+                embed_override_positions=forward_batch.embed_override_positions,
+            )
+
+        if input_embeds is not None:
+            kwargs["input_embeds"] = input_embeds
         if not self.is_generation:
             kwargs["get_embedding"] = True
 
