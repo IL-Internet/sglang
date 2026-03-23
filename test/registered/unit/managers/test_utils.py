@@ -4,9 +4,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="stage-a-cpu-only")
 
-import dataclasses
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -27,19 +26,25 @@ class TestValidateInputLength(unittest.TestCase):
 
     def test_within_limit_returns_none(self):
         req = self._make_req(100)
-        result = validate_input_length(req, max_req_input_len=200, allow_auto_truncate=False)
+        result = validate_input_length(
+            req, max_req_input_len=200, allow_auto_truncate=False
+        )
         self.assertIsNone(result)
 
     def test_exactly_at_limit_returns_error(self):
         """Input length == max is treated as exceeding (>= check)."""
         req = self._make_req(200)
-        result = validate_input_length(req, max_req_input_len=200, allow_auto_truncate=False)
+        result = validate_input_length(
+            req, max_req_input_len=200, allow_auto_truncate=False
+        )
         self.assertIsNotNone(result)
         self.assertIn("200", result)
 
     def test_exceeds_limit_without_truncate_returns_error(self):
         req = self._make_req(300)
-        result = validate_input_length(req, max_req_input_len=200, allow_auto_truncate=False)
+        result = validate_input_length(
+            req, max_req_input_len=200, allow_auto_truncate=False
+        )
         self.assertIsNotNone(result)
         self.assertIn("300", result)
         self.assertIn("200", result)
@@ -48,7 +53,9 @@ class TestValidateInputLength(unittest.TestCase):
 
     def test_exceeds_limit_with_truncate_truncates(self):
         req = self._make_req(300)
-        result = validate_input_length(req, max_req_input_len=200, allow_auto_truncate=True)
+        result = validate_input_length(
+            req, max_req_input_len=200, allow_auto_truncate=True
+        )
         self.assertIsNone(result)
         self.assertEqual(len(req.origin_input_ids), 200)
 
@@ -61,12 +68,16 @@ class TestValidateInputLength(unittest.TestCase):
 
     def test_empty_input_passes(self):
         req = self._make_req(0)
-        result = validate_input_length(req, max_req_input_len=200, allow_auto_truncate=False)
+        result = validate_input_length(
+            req, max_req_input_len=200, allow_auto_truncate=False
+        )
         self.assertIsNone(result)
 
     def test_single_token_at_limit(self):
         req = self._make_req(1)
-        result = validate_input_length(req, max_req_input_len=1, allow_auto_truncate=False)
+        result = validate_input_length(
+            req, max_req_input_len=1, allow_auto_truncate=False
+        )
         self.assertIsNotNone(result)
 
 
@@ -78,7 +89,9 @@ class TestGetAllocLenPerDecode(unittest.TestCase):
         args.speculative_algorithm = kwargs.get("speculative_algorithm", None)
         args.speculative_num_steps = kwargs.get("speculative_num_steps", None)
         args.speculative_eagle_topk = kwargs.get("speculative_eagle_topk", None)
-        args.speculative_num_draft_tokens = kwargs.get("speculative_num_draft_tokens", 0)
+        args.speculative_num_draft_tokens = kwargs.get(
+            "speculative_num_draft_tokens", 0
+        )
         args.page_size = kwargs.get("page_size", 1)
         return args
 
