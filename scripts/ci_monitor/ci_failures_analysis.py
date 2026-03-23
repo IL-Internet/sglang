@@ -102,12 +102,17 @@ class SGLangFailuresAnalyzer:
         print(f"Collected {len(all_runs)} total runs")
         return all_runs
 
-    def get_jobs_for_run(self, run_id: int) -> List[Dict]:
-        """Get all jobs for a specific workflow run, handling pagination."""
+    def get_jobs_for_run(self, run_id: int, filter: str = "latest") -> List[Dict]:
+        """Get all jobs for a specific workflow run, handling pagination.
+
+        Args:
+            run_id: The workflow run ID
+            filter: Job filter - "latest" (default) or "all" (all attempts)
+        """
         try:
             all_jobs = []
             url = f"{self.base_url}/repos/{self.repo}/actions/runs/{run_id}/jobs"
-            params = {"per_page": 100}  # Max per page
+            params = {"per_page": 100, "filter": filter}
 
             while url:
                 response = self.session.get(url, params=params, timeout=30)
@@ -984,6 +989,9 @@ class SGLangFailuresAnalyzer:
         job_max_streak: Dict[str, int] = defaultdict(int)
         job_total_failures: Dict[str, int] = defaultdict(int)
         job_total_runs: Dict[str, int] = defaultdict(int)
+        # Track flaky jobs (failed on first attempt, passed on rerun)
+        job_flaky_count: Dict[str, int] = defaultdict(int)
+        job_flaky_runs: Dict[str, List[Dict]] = defaultdict(list)
         job_first_failure_in_streak: Dict[str, Optional[Dict]] = {}
         job_last_failure_in_streak: Dict[str, Optional[Dict]] = {}
         job_recovery_info: Dict[str, Optional[Dict]] = {}
@@ -1011,7 +1019,9 @@ class SGLangFailuresAnalyzer:
                 run_info["pr_number"] = pull_requests[0].get("number")
 
             # Get jobs for this run
-            jobs = self.get_jobs_for_run(run.get("id"))
+            run_id = run.get("id")
+            jobs = self.get_jobs_for_run(run_id)
+            potential_flaky_jobs = []
 
             for job in jobs:
                 job_name = job.get("name", "")
@@ -1070,6 +1080,18 @@ class SGLangFailuresAnalyzer:
                 # Track recent runs (last 5 for each job)
                 run_attempt = job.get("run_attempt", 1)
 
+                # Collect potential flaky candidates (verified below)
+                if run_attempt > 1 and conclusion == "success":
+                    potential_flaky_jobs.append(
+                        {
+                            "job_name": job_name,
+                            "run_number": run_info["run_number"],
+                            "run_attempt": run_attempt,
+                            "job_url": job.get("html_url", run_info["url"]),
+                            "created_at": run_info["created_at"],
+                        }
+                    )
+
                 # Create status emoji with superscript if retry attempt > 1
                 if conclusion == "success":
                     status = "✅"
@@ -1103,6 +1125,32 @@ class SGLangFailuresAnalyzer:
                     }
                 )
 
+            # Verify potential flaky jobs by checking if they actually failed
+            # on a previous attempt (avoids false positives from "rerun all jobs")
+            if potential_flaky_jobs:
+                all_attempt_jobs = self.get_jobs_for_run(run_id, filter="all")
+                # Build map: job_name -> set of (attempt, conclusion) pairs
+                job_attempt_results: Dict[str, List[Tuple[int, str]]] = defaultdict(
+                    list
+                )
+                for aj in all_attempt_jobs:
+                    job_attempt_results[aj.get("name", "")].append(
+                        (aj.get("run_attempt", 1), aj.get("conclusion", ""))
+                    )
+
+                # Only count truly flaky jobs (ones that actually failed before)
+                for pf in potential_flaky_jobs:
+                    pf_attempt = pf["run_attempt"]
+                    attempts = job_attempt_results.get(pf["job_name"], [])
+                    # Check if any earlier attempt for this job was a failure
+                    had_earlier_failure = any(
+                        attempt < pf_attempt and conclusion == "failure"
+                        for attempt, conclusion in attempts
+                    )
+                    if had_earlier_failure:
+                        job_flaky_count[pf["job_name"]] += 1
+                        job_flaky_runs[pf["job_name"]].append(pf)
+
             time.sleep(0.05)
 
         # Build final results
@@ -1111,20 +1159,25 @@ class SGLangFailuresAnalyzer:
             # Get last 10 runs (oldest to latest, chronological order)
             recent_runs = job_recent_runs.get(job_name, [])[-10:]
 
+            flaky_count = job_flaky_count.get(job_name, 0)
+            total_runs = job_total_runs[job_name]
             job_streak_data[job_name] = {
                 "current_streak": job_current_streak[job_name],
                 "max_streak": job_max_streak[job_name],
                 "total_failures": job_total_failures[job_name],
-                "total_runs": job_total_runs[job_name],
+                "total_runs": total_runs,
                 "failure_rate": (
-                    job_total_failures[job_name] / job_total_runs[job_name] * 100
-                    if job_total_runs[job_name] > 0
+                    job_total_failures[job_name] / total_runs * 100
+                    if total_runs > 0
                     else 0
                 ),
                 "first_failure_in_streak": job_first_failure_in_streak.get(job_name),
                 "last_failure_in_streak": job_last_failure_in_streak.get(job_name),
                 "recovery_info": job_recovery_info.get(job_name),
                 "recent_runs": recent_runs,  # Last 10 runs with status emoji
+                "flaky_count": flaky_count,
+                "flaky_rate": (flaky_count / total_runs * 100 if total_runs > 0 else 0),
+                "flaky_runs": job_flaky_runs.get(job_name, [])[-5:],  # Last 5
             }
 
         return job_streak_data, job_current_streak
@@ -1391,6 +1444,73 @@ class SGLangFailuresAnalyzer:
             1 for d in nightly_scheduled_combined.values() if d["current_streak"] >= 2
         )
 
+        # Aggregate flaky jobs from scheduled + general Nvidia data
+        # General Nvidia runs have higher volume, good for flaky detection
+        flaky_workflow_map = [
+            # Scheduled runs (all hardware)
+            (pr_test_nvidia_scheduled_data, "Nvidia", "PR Test"),
+            (pr_test_amd_scheduled_data, "AMD", "PR Test"),
+            (pr_test_xeon_scheduled_data, "Intel", "PR Test"),
+            (pr_test_xpu_scheduled_data, "XPU", "PR Test"),
+            (pr_test_npu_scheduled_data, "NPU", "PR Test"),
+            (nightly_nvidia_scheduled_data, "Nvidia", "Nightly"),
+            (nightly_amd_scheduled_data, "AMD", "Nightly"),
+            (nightly_intel_scheduled_data, "Intel", "Nightly"),
+            (nightly_npu_scheduled_data, "NPU", "Nightly"),
+            # General Nvidia runs
+            (pr_test_nvidia_general_data, "Nvidia", "PR Test"),
+            (nightly_nvidia_general_data, "Nvidia", "Nightly"),
+        ]
+        # Only include flaky runs from the past 24 hours
+        from datetime import timedelta, timezone
+
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=24)
+
+        flaky_jobs = {}
+        for workflow_data, hardware, test_type in flaky_workflow_map:
+            for job_name, job_data in workflow_data.items():
+                all_flaky_runs = job_data.get("flaky_runs", [])
+                # Filter to only flaky runs within the past 24 hours
+                recent_flaky_runs = []
+                for fr in all_flaky_runs:
+                    created_at = fr.get("created_at", "")
+                    if created_at:
+                        try:
+                            run_time = datetime.fromisoformat(
+                                created_at.replace("Z", "+00:00")
+                            )
+                            if run_time >= cutoff_time:
+                                recent_flaky_runs.append(fr)
+                        except (ValueError, TypeError):
+                            pass
+
+                if recent_flaky_runs:
+                    key = f"{hardware}/{test_type}/{job_name}"
+                    if key in flaky_jobs:
+                        # Merge runs from general data into scheduled data
+                        # Deduplicate by run_number to avoid double-counting
+                        existing_run_nums = {
+                            r.get("run_number")
+                            for r in flaky_jobs[key]["recent_flaky_runs"]
+                        }
+                        for fr in recent_flaky_runs:
+                            if fr.get("run_number") not in existing_run_nums:
+                                flaky_jobs[key]["recent_flaky_runs"].append(fr)
+                        flaky_jobs[key]["flaky_count"] = len(
+                            flaky_jobs[key]["recent_flaky_runs"]
+                        )
+                        flaky_jobs[key]["total_runs"] += job_data.get("total_runs", 0)
+                    else:
+                        flaky_jobs[key] = {
+                            "job_name": job_name,
+                            "hardware": hardware,
+                            "test_type": test_type,
+                            "flaky_count": len(recent_flaky_runs),
+                            "total_runs": job_data.get("total_runs", 0),
+                            "flaky_rate": job_data.get("flaky_rate", 0),
+                            "recent_flaky_runs": recent_flaky_runs,
+                        }
+
         report_data = {
             "summary": {
                 "total_jobs": len(sorted_jobs),
@@ -1445,6 +1565,7 @@ class SGLangFailuresAnalyzer:
                 runner_test_failures if runner_test_failures else {}
             ),
             "online_runners": online_runners if online_runners else {},
+            "flaky_jobs": flaky_jobs,
         }
 
         # Save to JSON only if output file is specified
@@ -2376,6 +2497,65 @@ class SGLangFailuresAnalyzer:
                 show_test_failures=True,
                 test_failures_dict=job_test_failures_general,
             )
+
+            # Flaky Jobs Section
+            flaky_jobs = report_data.get("flaky_jobs", {})
+            if flaky_jobs:
+                summary_lines.append("## Flaky Jobs (Passed After Rerun)")
+                summary_lines.append("")
+                summary_lines.append(
+                    "_These jobs failed on their first attempt but passed after rerun. "
+                    "Gate/admin jobs are excluded._"
+                )
+                summary_lines.append("")
+                summary_lines.append(
+                    "| Job | Hardware | Test Type | Flaky Count | Total Runs | Flaky Rate | Recent Flaky Runs |"
+                )
+                summary_lines.append(
+                    "|-----|----------|-----------|-------------|------------|------------|-------------------|"
+                )
+
+                # Sort by flaky_count descending
+                sorted_flaky = sorted(
+                    flaky_jobs.values(),
+                    key=lambda x: (x["flaky_count"], x.get("flaky_rate", 0)),
+                    reverse=True,
+                )
+
+                for fj in sorted_flaky:
+                    job_name = fj["job_name"]
+                    hardware = fj["hardware"]
+                    test_type = fj["test_type"]
+                    flaky_count = fj["flaky_count"]
+                    total_runs = fj["total_runs"]
+                    flaky_rate = fj["flaky_rate"]
+
+                    # Build links to recent flaky runs
+                    recent_links = []
+                    for fr in fj.get("recent_flaky_runs", [])[-3:]:
+                        run_num = fr.get("run_number", "?")
+                        attempt = fr.get("run_attempt", 2)
+                        url = fr.get("job_url", "")
+                        if url:
+                            recent_links.append(
+                                f"[#{run_num} (attempt {attempt})]({url})"
+                            )
+                        else:
+                            recent_links.append(f"#{run_num} (attempt {attempt})")
+
+                    recent_str = ", ".join(recent_links) if recent_links else "N/A"
+
+                    summary_lines.append(
+                        f"| `{job_name}` | {hardware} | {test_type} | "
+                        f"{flaky_count} | {total_runs} | {flaky_rate:.0f}% | {recent_str} |"
+                    )
+
+                summary_lines.append("")
+            else:
+                summary_lines.append("## Flaky Jobs (Passed After Rerun)")
+                summary_lines.append("")
+                summary_lines.append("No flaky jobs detected in scheduled runs.")
+                summary_lines.append("")
 
             # Write summary
             with open(github_step_summary, "a", encoding="utf-8") as f:
