@@ -135,6 +135,9 @@ def npu_format_cast(
             "significantly reduced."
         )
         return tensor
+    # Skip format cast for meta tensors (used in offloader)
+    elif tensor.device.type == "meta":
+        return tensor
     else:
         return torch.ops.npu.npu_format_cast(tensor, acl_format.value)
 
