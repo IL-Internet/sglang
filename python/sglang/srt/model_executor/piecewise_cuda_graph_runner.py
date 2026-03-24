@@ -401,6 +401,7 @@ class PiecewiseCudaGraphRunner:
                 num_token_non_padded=None,
                 global_forward_mode=ForwardMode.EXTEND,
                 lora_ids=None,
+                mm_inputs=[] if self.is_multimodal else None,
             )
 
         # Attention backend
