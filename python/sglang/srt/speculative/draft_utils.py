@@ -69,9 +69,9 @@ class DraftBackendFactory:
             "flashinfer": self._create_flashinfer_prefill_backend,
             "triton": self._create_triton_prefill_backend,
             "aiter": self._create_aiter_prefill_backend,
-            "fa3": self._create_fa3_prefill_backend,
+            "fa3": lambda: self._create_fa_prefill_backend(fa_impl_ver=3),
             "hybrid_linear_attn": (
-                self._create_fa3_prefill_backend
+                (lambda: self._create_fa_prefill_backend(fa_impl_ver=3))
                 if not is_blackwell()
                 else self._create_triton_prefill_backend
             ),
@@ -80,7 +80,7 @@ class DraftBackendFactory:
             "trtllm_mla": self._create_trtllm_mla_prefill_backend,
             "nsa": self._create_nsa_prefill_backend,
             "ascend": self._create_ascend_prefill_backend,
-            "fa4": self._create_fa4_prefill_backend,  # use fa3 backend for fa4 since fa4 multi-step draft backend is not implemented yet
+            "fa4": lambda: self._create_fa_prefill_backend(fa_impl_ver=4),  # use fa3 backend for fa4 since fa4 multi-step draft backend is not implemented yet
         }
         backend_name = (
             "decode_attention_backend"
@@ -218,20 +218,13 @@ class DraftBackendFactory:
 
         return AiterAttnBackend(self.draft_model_runner, skip_prefill=False)
 
-    def _create_fa3_prefill_backend(self):
-        from sglang.srt.layers.attention.flashattention_backend import (
-            FlashAttentionBackend,
-        )
-
-        return FlashAttentionBackend(self.draft_model_runner, skip_prefill=False)
-
-    def _create_fa4_prefill_backend(self):
+    def _create_fa_prefill_backend(self, fa_impl_ver: int = 3):
         from sglang.srt.layers.attention.flashattention_backend import (
             FlashAttentionBackend,
         )
 
         return FlashAttentionBackend(
-            self.draft_model_runner, skip_prefill=False, fa_impl_ver=4
+            self.draft_model_runner, skip_prefill=False, fa_impl_ver=fa_impl_ver
         )
 
     def _create_trtllm_mha_prefill_backend(self):
