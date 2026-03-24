@@ -477,21 +477,17 @@ def _get_activation_type(activation: str) -> int:
     """Map SGLang activation string to FlashInfer ActivationType int value."""
     from flashinfer.fused_moe.core import ActivationType
 
-    _MAP = {
+    _ACTIVATION_STR_TO_TYPE = {
         "silu": ActivationType.Swiglu,
         "relu2": ActivationType.Relu2,
     }
-    act = _MAP.get(activation)
+    act = _ACTIVATION_STR_TO_TYPE.get(activation)
     if act is None:
         raise ValueError(
             f"Unsupported activation '{activation}' for TRTLLM MoE. "
-            f"Expected one of {list(_MAP.keys())}."
+            f"Expected one of {list(_ACTIVATION_STR_TO_TYPE.keys())}."
         )
     return act.value
-
-
-# Keep the old name as an alias so external callers don't break.
-_get_fp8_activation_type = _get_activation_type
 
 
 @dataclass
