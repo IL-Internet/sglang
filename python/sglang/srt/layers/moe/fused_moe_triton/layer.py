@@ -1170,9 +1170,10 @@ class FlashInferFusedMoE(FusedMoE):
             return self.forward_impl(hidden_states, topk_output)
 
     def forward_impl(self, hidden_states: torch.Tensor, topk_output: TopKOutput):
+        _SUPPORTED_ACTIVATIONS = {"silu", "relu2"}
         assert (
-            self.moe_runner_config.activation == "silu"
-        ), "Only silu is supported for flashinfer trtllm moe"
+            self.moe_runner_config.activation in _SUPPORTED_ACTIVATIONS
+        ), f"Only {_SUPPORTED_ACTIVATIONS} are supported for flashinfer trtllm moe, got '{self.moe_runner_config.activation}'"
         assert self.quant_method is not None
         assert (
             topk_output.topk_config.renormalize
@@ -1180,9 +1181,6 @@ class FlashInferFusedMoE(FusedMoE):
         assert (
             self.num_fused_shared_experts == 0
         ), "Fused shared experts are not supported for flashinfer trtllm moe"
-        assert (
-            self.moe_runner_config.is_gated
-        ), "Only gated MoEs are supported for flashinfer trtllm moe"
 
         router_logits = topk_output.router_logits
         topk_config = topk_output.topk_config
@@ -1323,9 +1321,10 @@ class FlashInferFP4MoE(FusedMoE):
 
         assert isinstance(self.quant_method, ModelOptNvFp4FusedMoEMethod)
 
+        _SUPPORTED_ACTIVATIONS = {"silu", "relu2"}
         assert (
-            self.moe_runner_config.is_gated
-        ), "Only gated MoEs are supported for flashinfer fp4 moe"
+            self.moe_runner_config.activation in _SUPPORTED_ACTIVATIONS
+        ), f"Only {_SUPPORTED_ACTIVATIONS} are supported for flashinfer fp4 moe, got '{self.moe_runner_config.activation}'"
 
         assert TopKOutputChecker.format_is_bypassed(topk_output)
 

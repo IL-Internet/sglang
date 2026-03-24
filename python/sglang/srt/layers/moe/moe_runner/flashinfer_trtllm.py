@@ -31,9 +31,12 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.utils.common import (
     is_cuda_alike,
     is_flashinfer_available,
-    is_sm120_supported,
     next_power_of_2,
 )
+
+from sglang.srt.layers.quantization.utils import round_up_to_multiple
+
+logger = __import__("logging").getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -41,12 +44,47 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
 
-if is_flashinfer_available() and is_sm120_supported():
+if is_flashinfer_available():
     from flashinfer import fp4_quantize
 elif is_cuda_alike():
     from sglang.jit_kernel.nvfp4 import scaled_fp4_quant as fp4_quantize
 else:
     fp4_quantize = None
+
+
+def _align_fp8_moe_weights(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    is_gated: bool,
+    min_alignment: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Pad intermediate size so FlashInfer TRTLLM FP8 kernels' alignment holds.
+
+    Returns (w13, w2, padded_intermediate).
+    """
+    num_experts, hidden_size, intermediate = w2.shape
+
+    padded_intermediate = round_up_to_multiple(intermediate, min_alignment)
+    if padded_intermediate == intermediate:
+        return w13, w2, intermediate
+
+    logger.info(
+        "FP8 MoE: padding intermediate size from %d to %d (alignment=%d)",
+        intermediate,
+        padded_intermediate,
+        min_alignment,
+    )
+
+    up_mult = 2 if is_gated else 1
+    padded_gate_up = up_mult * padded_intermediate
+
+    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
+    padded_w13[:, : w13.shape[1], :] = w13
+
+    padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate))
+    padded_w2[:, :, :intermediate] = w2
+
+    return padded_w13, padded_w2, padded_intermediate
 
 
 def align_fp8_moe_weights_for_flashinfer_trtllm(
@@ -60,32 +98,53 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
             This is needed for ModelOpt FP8 checkpoints which store weights in
             [Up, Gate] order, while regular FP8 checkpoints store them in [Gate, Up].
     """
-    from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_a
+    from flashinfer import shuffle_matrix_a
+
+    is_gated = (
+        getattr(layer, "moe_runner_config", None)
+        and layer.moe_runner_config.is_gated
+    )
+    if is_gated is None:
+        is_gated = True
 
     w13_weight = cast(torch.Tensor, layer.w13_weight)
     w2_weight = cast(torch.Tensor, layer.w2_weight)
-    num_experts, two_n, hidden = w13_weight.shape
+    num_experts, gate_up_dim, hidden = w13_weight.shape
 
-    # Optionally swap W13 halves: [Up, Gate] -> [Gate, Up]
-    if swap_w13_halves:
-        inter = two_n // 2
+    # Optionally swap W13 halves: [Up, Gate] -> [Gate, Up] (only for gated)
+    if swap_w13_halves and is_gated:
+        inter = gate_up_dim // 2
         w13_weight = (
             w13_weight.reshape(num_experts, 2, inter, hidden)
             .flip(dims=[1])
-            .reshape(num_experts, two_n, hidden)
+            .reshape(num_experts, gate_up_dim, hidden)
         )
 
-    w13_interleaved_list = [
-        reorder_rows_for_gated_act_gemm(w13_weight[i]) for i in range(num_experts)
-    ]
-    w13_interleaved: torch.Tensor = torch.stack(w13_interleaved_list).reshape(
-        num_experts, two_n, hidden
+    # Pad for kernel alignment (non-gated needs 128, gated needs 16)
+    min_alignment = 16 if is_gated else 128
+    w13_weight, w2_weight, _ = _align_fp8_moe_weights(
+        w13_weight, w2_weight, is_gated, min_alignment
     )
+    num_experts, gate_up_dim, hidden = w13_weight.shape
+
+    epilogue_tile_m = 128
+
+    if is_gated:
+        from flashinfer import reorder_rows_for_gated_act_gemm
+
+        w13_interleaved_list = [
+            reorder_rows_for_gated_act_gemm(w13_weight[i])
+            for i in range(num_experts)
+        ]
+        w13_processed: torch.Tensor = torch.stack(w13_interleaved_list).reshape(
+            num_experts, gate_up_dim, hidden
+        )
+    else:
+        w13_processed = w13_weight
 
     # Shuffle weights for transposed MMA output (both W13, W2)
-    epilogue_tile_m = 128
     w13_shuffled = [
-        shuffle_matrix_a(w13_interleaved[i].view(torch.uint8), epilogue_tile_m)
+        shuffle_matrix_a(w13_processed[i].view(torch.uint8), epilogue_tile_m)
         for i in range(num_experts)
     ]
     w2_shuffled = [
@@ -114,7 +173,12 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     w13_weight_scale = cast(torch.Tensor, layer.w13_weight_scale).to(torch.float32)
     w2_weight_scale = cast(torch.Tensor, layer.w2_weight_scale).to(torch.float32)
 
-    output1_scales_scalar = w13_weight_scale * input_scale * (1.0 / activation_scale)
+    # For gated (SwiGLU): g1_alphas = w1_scale * a1_scale, g1_scale_c = g1_alphas / a2_scale
+    # For non-gated (Relu2): g1_scale_c = 1 / a2_scale (no gate dequant contribution)
+    if is_gated:
+        output1_scales_scalar = w13_weight_scale * input_scale * (1.0 / activation_scale)
+    else:
+        output1_scales_scalar = torch.ones_like(w13_weight_scale) * (1.0 / activation_scale)
     output1_scales_gate_scalar = w13_weight_scale * input_scale
     output2_scales_scalar = activation_scale * w2_weight_scale
 
@@ -125,13 +189,68 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     layer.output2_scales_scalar = Parameter(output2_scales_scalar, requires_grad=False)
 
 
+def _align_mxfp8_moe_weights(
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    is_gated: bool,
+    min_alignment: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Pad intermediate size so FlashInfer TRTLLM MXFP8 kernels' alignment holds.
+
+    Returns (w13, w13_scale, w2, w2_scale, padded_intermediate).
+    """
+    num_experts, hidden_size, intermediate = w2.shape
+
+    padded_intermediate = round_up_to_multiple(intermediate, min_alignment)
+    if padded_intermediate == intermediate:
+        return w13, w13_scale, w2, w2_scale, intermediate
+
+    logger.info(
+        "MXFP8 MoE: padding intermediate size from %d to %d (alignment=%d)",
+        intermediate,
+        padded_intermediate,
+        min_alignment,
+    )
+
+    up_mult = 2 if is_gated else 1
+    padded_gate_up = up_mult * padded_intermediate
+
+    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
+    padded_w13[:, : w13.shape[1], :] = w13
+
+    padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate))
+    padded_w2[:, :, :intermediate] = w2
+
+    padded_w13_scale = w13_scale.new_zeros(
+        (num_experts, padded_gate_up, w13_scale.shape[2])
+    )
+    padded_w13_scale[:, : w13_scale.shape[1], :] = w13_scale
+
+    # Scale's last dim tracks intermediate / block_size (MXFP8 block_size = 32)
+    scale_block_k = intermediate // w2_scale.shape[2] if w2_scale.shape[2] > 0 else 32
+    padded_w2_scale = w2_scale.new_zeros(
+        (num_experts, hidden_size, padded_intermediate // scale_block_k)
+    )
+    padded_w2_scale[:, :, : w2_scale.shape[2]] = w2_scale
+
+    return padded_w13, padded_w13_scale, padded_w2, padded_w2_scale, padded_intermediate
+
+
 def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     """Prepare MXFP8 MoE weights/scales for FlashInfer TRT-LLM kernels."""
     from flashinfer import (
-        reorder_rows_for_gated_act_gemm,
         shuffle_matrix_a,
         shuffle_matrix_sf_a,
     )
+
+    is_gated = (
+        getattr(layer, "moe_runner_config", None)
+        and layer.moe_runner_config.is_gated
+    )
+    if is_gated is None:
+        is_gated = True
 
     w13_weight = cast(torch.Tensor, layer.w13_weight).contiguous()
     w2_weight = cast(torch.Tensor, layer.w2_weight).contiguous()
@@ -141,16 +260,30 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     assert w13_scale.dtype == torch.uint8
     assert w2_scale.dtype == torch.uint8
 
-    num_experts, two_n, _ = w13_weight.shape
+    # Pad for kernel alignment (non-gated needs 128, gated needs 16)
+    min_alignment = 16 if is_gated else 128
+    w13_weight, w13_scale, w2_weight, w2_scale, _ = _align_mxfp8_moe_weights(
+        w13_weight, w13_scale, w2_weight, w2_scale, is_gated, min_alignment
+    )
+
+    num_experts, gate_up_dim, _ = w13_weight.shape
     _, hidden_size, _ = w2_weight.shape
     epilogue_tile_m = 128
 
-    w13_interleaved = [
-        reorder_rows_for_gated_act_gemm(w13_weight[i]) for i in range(num_experts)
-    ]
-    w13_scale_interleaved = [
-        reorder_rows_for_gated_act_gemm(w13_scale[i]) for i in range(num_experts)
-    ]
+    if is_gated:
+        from flashinfer import reorder_rows_for_gated_act_gemm
+
+        w13_interleaved = [
+            reorder_rows_for_gated_act_gemm(w13_weight[i])
+            for i in range(num_experts)
+        ]
+        w13_scale_interleaved = [
+            reorder_rows_for_gated_act_gemm(w13_scale[i])
+            for i in range(num_experts)
+        ]
+    else:
+        w13_interleaved = [w13_weight[i] for i in range(num_experts)]
+        w13_scale_interleaved = [w13_scale[i] for i in range(num_experts)]
 
     w13_shuffled = [
         shuffle_matrix_a(w13_interleaved[i].view(torch.uint8), epilogue_tile_m)
@@ -162,7 +295,7 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     ]
     w13_scale_shuffled = [
         shuffle_matrix_sf_a(
-            w13_scale_interleaved[i].view(torch.uint8).reshape(two_n, -1),
+            w13_scale_interleaved[i].view(torch.uint8).reshape(gate_up_dim, -1),
             epilogue_tile_m,
         )
         for i in range(num_experts)
@@ -196,10 +329,66 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     layer.w2_weight_scale_inv.format_ue8m0 = True
 
 
+def _align_fp4_moe_weights(
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    is_gated: bool,
+    min_alignment: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Pad intermediate size so FlashInfer TRTLLM FP4 kernels' alignment holds.
+
+    Some FlashInfer FP4 MoE kernels require the intermediate size to be
+    divisible by *min_alignment*. When TP slicing makes the local
+    intermediate size misaligned, we zero-pad the gate/up and down
+    projection weights (and their block-scales) along that dimension.
+
+    Returns (w13, w13_scale, w2, w2_scale, padded_intermediate).
+    """
+    num_experts, hidden_size, intermediate_packed = w2.shape
+    intermediate = intermediate_packed * 2  # FP4 packs 2 values per byte
+
+    padded_intermediate = round_up_to_multiple(intermediate, min_alignment)
+    if padded_intermediate == intermediate:
+        return w13, w13_scale, w2, w2_scale, intermediate
+
+    logger.info(
+        "FP4 MoE: padding intermediate size from %d to %d (alignment=%d)",
+        intermediate,
+        padded_intermediate,
+        min_alignment,
+    )
+
+    up_mult = 2 if is_gated else 1
+    padded_gate_up = up_mult * padded_intermediate
+
+    # Pad w13 along dim-1 (gate_up rows) and w2 along dim-2 (intermediate cols)
+    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
+    padded_w13[:, : w13.shape[1], :] = w13
+
+    padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate // 2))
+    padded_w2[:, :, : w2.shape[2]] = w2
+
+    # Block-scale tensors: hidden_size // 16 columns for w13, intermediate // 16 for w2
+    padded_w13_scale = w13_scale.new_zeros(
+        (num_experts, padded_gate_up, w13_scale.shape[2])
+    )
+    padded_w13_scale[:, : w13_scale.shape[1], :] = w13_scale
+
+    padded_w2_scale = w2_scale.new_zeros(
+        (num_experts, hidden_size, padded_intermediate // 16)
+    )
+    padded_w2_scale[:, :, : w2_scale.shape[2]] = w2_scale
+
+    return padded_w13, padded_w13_scale, padded_w2, padded_w2_scale, padded_intermediate
+
+
 def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     """Prepare FP4 MoE weights/scales for FlashInfer TRT-LLM kernels.
 
     This function handles the weight transformation needed for FP4 TRTLLM MoE:
+    - Pads intermediate dimension for kernel alignment constraints
     - Reorders weights for gated activation GEMM
     - Shuffles weights and scales for transposed MMA output
     - Computes the output scale factors
@@ -213,6 +402,22 @@ def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     w13_weight_scale = cast(torch.Tensor, layer.w13_weight_scale)
     w2_weight_scale = cast(torch.Tensor, layer.w2_weight_scale)
 
+    is_gated = layer.moe_runner_config.is_gated
+    min_alignment = 16 if is_gated else 128
+
+    # Pad for kernel alignment before shuffle/reorder
+    w13_weight, w13_weight_scale, w2_weight, w2_weight_scale, intermediate_size = (
+        _align_fp4_moe_weights(
+            w13_weight,
+            w13_weight_scale,
+            w2_weight,
+            w2_weight_scale,
+            is_gated,
+            min_alignment,
+        )
+    )
+
+
     (
         gemm1_weights_fp4_shuffled,
         gemm1_scales_fp4_shuffled,
@@ -224,8 +429,9 @@ def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
         w13_weight_scale,
         w2_weight_scale,
         w2_weight.size(-2),  # hidden_size
-        w13_weight.size(-2) // 2,  # intermediate_size
+        intermediate_size,  # padded intermediate_size
         w13_weight.size(0),  # num_experts
+        is_gated=is_gated,
     )
 
     # Set flashinfer parameters
@@ -238,14 +444,25 @@ def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     copy_or_rebind_param(layer, "gemm1_scales_fp4_shuffled", gemm1_scales_fp4_shuffled)
     copy_or_rebind_param(layer, "gemm2_scales_fp4_shuffled", gemm2_scales_fp4_shuffled)
 
-    # Compute additional scaling factor needed for TRT-LLM
+    # Compute additional scaling factor needed for TRT-LLM.
+    # For gated (SwiGLU): g1_scale_c = g1_alphas * a2_gscale
+    # For non-gated (Relu2): g1_scale_c = a2_gscale (no gate dequant contribution)
+    # The kernel indexes by expert, so g1_scale_c must be per-expert (1-D).
     w2_input_scale_quant = cast(torch.Tensor, layer.w2_input_scale_quant)
     g1_alphas = cast(torch.Tensor, layer.g1_alphas)
-    copy_or_rebind_param(
-        layer,
-        "g1_scale_c",
-        (w2_input_scale_quant * g1_alphas).to(torch.float32),
-    )
+    if layer.moe_runner_config.is_gated:
+        g1_scale_c = (w2_input_scale_quant * g1_alphas).to(torch.float32)
+    else:
+        num_experts = g1_alphas.shape[0]
+        g1_scale_c = (
+            w2_input_scale_quant.to(torch.float32)
+            .expand(num_experts)
+            .contiguous()
+        )
+    copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c)
+
+    # Update intermediate_size_per_partition to reflect any padding applied
+    layer.intermediate_size_per_partition = intermediate_size
 
     # Clean up weights that won't be used by TRT-LLM
     del (
@@ -254,6 +471,27 @@ def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
         layer.w13_weight,
         layer.w13_weight_scale,
     )
+
+
+def _get_activation_type(activation: str) -> int:
+    """Map SGLang activation string to FlashInfer ActivationType int value."""
+    from flashinfer.fused_moe.core import ActivationType
+
+    _MAP = {
+        "silu": ActivationType.Swiglu,
+        "relu2": ActivationType.Relu2,
+    }
+    act = _MAP.get(activation)
+    if act is None:
+        raise ValueError(
+            f"Unsupported activation '{activation}' for TRTLLM MoE. "
+            f"Expected one of {list(_MAP.keys())}."
+        )
+    return act.value
+
+
+# Keep the old name as an alias so external callers don't break.
+_get_fp8_activation_type = _get_activation_type
 
 
 @dataclass
@@ -286,6 +524,9 @@ class FlashInferTrtllmFp8MoeQuantInfo(MoeQuantInfo):
     output2_scales_scalar: torch.Tensor | None = None
     use_routing_scales_on_input: bool = False
 
+    # Activation type (None = kernel default / Swiglu)
+    activation_type: int | None = None
+
 
 def _pack_topk_for_flashinfer_routed(
     topk_ids: torch.Tensor, topk_weights: torch.Tensor
@@ -310,7 +551,11 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.layers.moe.utils import RoutingMethodType
 
-    assert runner_config.activation == "silu", "Only silu is supported."
+    _SUPPORTED_FP8_ACTIVATIONS = {"silu", "relu2"}
+    assert runner_config.activation in _SUPPORTED_FP8_ACTIVATIONS, (
+        f"Only {_SUPPORTED_FP8_ACTIVATIONS} are supported for FP8 MoE, "
+        f"got '{runner_config.activation}'."
+    )
     assert not runner_config.no_combine, "no_combine is not supported for flashinfer."
 
     hidden_states = dispatch_output.hidden_states
@@ -408,6 +653,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 use_shuffled_weight=use_shuffled_weight,
                 tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
                 fp8_quantization_type=int(fp8_quantization_type),
+                activation_type=quant_info.activation_type,
             )
         else:
             assert TopKOutputChecker.format_is_bypassed(topk_output)
@@ -441,6 +687,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
                 use_shuffled_weight=use_shuffled_weight,
                 tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
                 fp8_quantization_type=int(fp8_quantization_type),
+                activation_type=quant_info.activation_type,
             )
         symm_output.copy_(output)
         output = symm_output
@@ -469,8 +716,13 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         # Move kernel call outside context manager to avoid graph breaks
         # during torch.compile for piecewise cuda graph.
         # Use custom op wrapper for torch.compile compatibility.
+        if routing_method_type == RoutingMethodType.DeepSeekV3:
+            router_logits = router_logits.to(torch.float32)
+        else:
+            router_logits = router_logits.to(torch.bfloat16)
+
         output = trtllm_fp8_per_tensor_scale_moe_wrapper(
-            routing_logits=router_logits.to(torch.bfloat16),
+            routing_logits=router_logits,
             routing_bias=routing_bias_cast,
             hidden_states=a_q,
             gemm1_weights=quant_info.w13_weight,
@@ -493,6 +745,7 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
             use_routing_scales_on_input=False,
             routing_method_type=routing_method_type,
             tune_max_num_tokens=next_power_of_2(a_q.shape[0]),
+            activation_type=quant_info.activation_type,
         )
         symm_output.copy_(output)
         output = symm_output
@@ -560,42 +813,32 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     dispatch_output: StandardDispatchOutput,
     quant_info: FlashInferTrtllmFp4MoeQuantInfo,
     runner_config: MoeRunnerConfig,
+    use_routed_topk: bool = False,
 ) -> StandardCombineInput:
     """FlashInfer TRTLLM FP4 MoE forward pass.
 
     This function handles the FP4 TRTLLM MoE path that was previously in
     FlashInferFP4MoE.forward_impl and ModelOptNvFp4FusedMoEMethod.apply.
-    """
-    from flashinfer.fused_moe import trtllm_fp4_block_scale_moe
 
+    When use_routed_topk=True, uses the modular (pre-routed) kernel which
+    has no topK limit. Otherwise uses the monolithic kernel (topK <= 10).
+    """
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.layers.moe.utils import RoutingMethodType
 
-    assert runner_config.activation == "silu", "Only silu is supported for FP4 MoE."
-    assert runner_config.is_gated, "Only gated MoEs are supported for FP4 MoE."
+    _SUPPORTED_FP4_ACTIVATIONS = {"silu", "relu2"}
+    assert runner_config.activation in _SUPPORTED_FP4_ACTIVATIONS, (
+        f"Only {_SUPPORTED_FP4_ACTIVATIONS} are supported for FP4 MoE, "
+        f"got '{runner_config.activation}'."
+    )
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
-    assert TopKOutputChecker.format_is_bypassed(topk_output)
-
-    router_logits = topk_output.router_logits
-    topk_config = topk_output.topk_config
-    routing_method_type = quant_info.routing_method_type
 
     # Quantize hidden states to FP4
     hs_fp4, hs_scale_linear = quantize_hidden_states_fp4(
         hidden_states, quant_info.w13_input_scale_quant
-    )
-
-    # DeepSeekV3 style routing requires float32 router logits
-    if routing_method_type == RoutingMethodType.DeepSeekV3:
-        router_logits = router_logits.to(torch.float32)
-
-    correction_bias = (
-        None
-        if topk_config.correction_bias is None
-        else topk_config.correction_bias.to(hidden_states.dtype)
     )
 
     with use_symmetric_memory(get_tp_group(), disabled=not is_allocation_symmetric()):
@@ -607,47 +850,116 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             num_tokens, hidden_size, dtype=torch.bfloat16, device=hs_fp4.device
         )
 
-    result = trtllm_fp4_block_scale_moe(
-        routing_logits=router_logits,
-        routing_bias=correction_bias,
-        hidden_states=hs_fp4,
-        hidden_states_scale=hs_scale_linear.view(torch.float8_e4m3fn).reshape(
-            *hs_scale_linear.shape[:-1], -1
-        ),
-        gemm1_weights=quant_info.gemm1_weights_fp4_shuffled,
-        gemm1_weights_scale=quant_info.gemm1_scales_fp4_shuffled.view(
-            torch.float8_e4m3fn
-        ),
-        gemm1_bias=None,
-        gemm1_alpha=None,
-        gemm1_beta=None,
-        gemm1_clamp_limit=None,
-        gemm2_weights=quant_info.gemm2_weights_fp4_shuffled,
-        gemm2_weights_scale=quant_info.gemm2_scales_fp4_shuffled.view(
-            torch.float8_e4m3fn
-        ),
-        gemm2_bias=None,
-        output1_scale_scalar=quant_info.g1_scale_c,
-        output1_scale_gate_scalar=quant_info.g1_alphas,
-        output2_scale_scalar=quant_info.g2_alphas,
-        num_experts=quant_info.global_num_experts,
-        top_k=topk_config.top_k,
-        n_group=topk_config.num_expert_group,
-        topk_group=topk_config.topk_group,
-        intermediate_size=quant_info.intermediate_size_per_partition,
-        local_expert_offset=quant_info.local_expert_offset,
-        local_num_experts=quant_info.local_num_experts,
-        routed_scaling_factor=runner_config.routed_scaling_factor,
-        tile_tokens_dim=None,
-        routing_method_type=(
-            routing_method_type
-            if routing_method_type is not None
-            else RoutingMethodType.Default
-        ),
-        do_finalize=True,
-        tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
-        output=symm_output,
-    )[0]
+    hs_scale_fp8 = hs_scale_linear.view(torch.float8_e4m3fn).reshape(
+        *hs_scale_linear.shape[:-1], -1
+    )
+    activation_type = _get_activation_type(runner_config.activation)
+
+    if use_routed_topk:
+        from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+
+        assert (
+            runner_config.top_k is not None
+        ), "runner_config.top_k is required for flashinfer_trtllm_routed."
+        assert TopKOutputChecker.format_is_standard(topk_output)
+
+        packed_topk_ids = _pack_topk_for_flashinfer_routed(
+            topk_ids=topk_output.topk_ids,
+            topk_weights=topk_output.topk_weights,
+        )
+
+        trtllm_fp4_block_scale_routed_moe(
+            topk_ids=packed_topk_ids,
+            routing_bias=None,
+            hidden_states=hs_fp4,
+            hidden_states_scale=hs_scale_fp8,
+            gemm1_weights=quant_info.gemm1_weights_fp4_shuffled,
+            gemm1_weights_scale=quant_info.gemm1_scales_fp4_shuffled.view(
+                torch.float8_e4m3fn
+            ),
+            gemm1_bias=None,
+            gemm1_alpha=None,
+            gemm1_beta=None,
+            gemm1_clamp_limit=None,
+            gemm2_weights=quant_info.gemm2_weights_fp4_shuffled,
+            gemm2_weights_scale=quant_info.gemm2_scales_fp4_shuffled.view(
+                torch.float8_e4m3fn
+            ),
+            gemm2_bias=None,
+            output1_scale_scalar=quant_info.g1_scale_c,
+            output1_scale_gate_scalar=quant_info.g1_alphas,
+            output2_scale_scalar=quant_info.g2_alphas,
+            num_experts=quant_info.global_num_experts,
+            top_k=runner_config.top_k,
+            n_group=0,
+            topk_group=0,
+            intermediate_size=quant_info.intermediate_size_per_partition,
+            local_expert_offset=quant_info.local_expert_offset,
+            local_num_experts=quant_info.local_num_experts,
+            routed_scaling_factor=None,
+            routing_method_type=1,
+            do_finalize=True,
+            activation_type=activation_type,
+            output=symm_output,
+        )
+        result = symm_output
+    else:
+        from flashinfer.fused_moe import trtllm_fp4_block_scale_moe
+
+        assert TopKOutputChecker.format_is_bypassed(topk_output)
+
+        router_logits = topk_output.router_logits
+        topk_config = topk_output.topk_config
+        routing_method_type = quant_info.routing_method_type
+
+        if routing_method_type == RoutingMethodType.DeepSeekV3:
+            router_logits = router_logits.to(torch.float32)
+
+        correction_bias = (
+            None
+            if topk_config.correction_bias is None
+            else topk_config.correction_bias.to(hidden_states.dtype)
+        )
+
+        result = trtllm_fp4_block_scale_moe(
+            routing_logits=router_logits,
+            routing_bias=correction_bias,
+            hidden_states=hs_fp4,
+            hidden_states_scale=hs_scale_fp8,
+            gemm1_weights=quant_info.gemm1_weights_fp4_shuffled,
+            gemm1_weights_scale=quant_info.gemm1_scales_fp4_shuffled.view(
+                torch.float8_e4m3fn
+            ),
+            gemm1_bias=None,
+            gemm1_alpha=None,
+            gemm1_beta=None,
+            gemm1_clamp_limit=None,
+            gemm2_weights=quant_info.gemm2_weights_fp4_shuffled,
+            gemm2_weights_scale=quant_info.gemm2_scales_fp4_shuffled.view(
+                torch.float8_e4m3fn
+            ),
+            gemm2_bias=None,
+            output1_scale_scalar=quant_info.g1_scale_c,
+            output1_scale_gate_scalar=quant_info.g1_alphas,
+            output2_scale_scalar=quant_info.g2_alphas,
+            num_experts=quant_info.global_num_experts,
+            top_k=topk_config.top_k,
+            n_group=topk_config.num_expert_group,
+            topk_group=topk_config.topk_group,
+            intermediate_size=quant_info.intermediate_size_per_partition,
+            local_expert_offset=quant_info.local_expert_offset,
+            local_num_experts=quant_info.local_num_experts,
+            routed_scaling_factor=runner_config.routed_scaling_factor,
+            routing_method_type=(
+                routing_method_type
+                if routing_method_type is not None
+                else RoutingMethodType.Default
+            ),
+            do_finalize=True,
+            activation_type=activation_type,
+            tune_max_num_tokens=next_power_of_2(hs_fp4.shape[0]),
+            output=symm_output,
+        )[0]
 
     return StandardCombineInput(hidden_states=result)
 
@@ -803,6 +1115,13 @@ def fused_experts_none_to_flashinfer_trtllm_routed(
     quant_info: MoeQuantInfo,
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
+    if isinstance(quant_info, FlashInferTrtllmFp4MoeQuantInfo):
+        return fused_experts_none_to_flashinfer_trtllm_fp4(
+            dispatch_output,
+            quant_info,
+            runner_config,
+            use_routed_topk=True,
+        )
     if isinstance(quant_info, FlashInferTrtllmFp8MoeQuantInfo):
         return fused_experts_none_to_flashinfer_trtllm_fp8(
             dispatch_output,
