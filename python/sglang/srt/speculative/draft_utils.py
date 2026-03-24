@@ -44,9 +44,9 @@ class DraftBackendFactory:
             "flashinfer": self._create_flashinfer_decode_backend,
             "triton": self._create_triton_decode_backend,
             "aiter": self._create_aiter_decode_backend,
-            "fa3": self._create_fa3_decode_backend,
+            "fa3": lambda: self._create_fa_decode_backend(fa_impl_ver=3),
             "hybrid_linear_attn": (
-                self._create_fa3_decode_backend
+                (lambda: self._create_fa_decode_backend(fa_impl_ver=3))
                 if not is_blackwell()
                 else self._create_triton_decode_backend
             ),
@@ -55,7 +55,7 @@ class DraftBackendFactory:
             "trtllm_mla": self._create_trtllm_mla_decode_backend,
             "nsa": self._create_nsa_decode_backend,
             "ascend": self._create_ascend_decode_backend,
-            "fa4": self._create_fa4_decode_backend,  # use fa3 backend for fa4 since fa4 multi-step draft backend is not implemented yet
+            "fa4": lambda: self._create_fa_decode_backend(fa_impl_ver=4),  # use fa3 backend for fa4 since fa4 multi-step draft backend is not implemented yet
         }
 
         return self._create_backend(
@@ -141,13 +141,16 @@ class DraftBackendFactory:
             self.draft_model_runner, self.topk, self.speculative_num_steps
         )
 
-    def _create_fa3_decode_backend(self):
+    def _create_fa_decode_backend(self, fa_impl_ver: int = 3):
         from sglang.srt.layers.attention.flashattention_backend import (
             FlashAttentionMultiStepBackend,
         )
 
         return FlashAttentionMultiStepBackend(
-            self.draft_model_runner, self.topk, self.speculative_num_steps
+            self.draft_model_runner,
+            self.topk,
+            self.speculative_num_steps,
+            fa_impl_ver=fa_impl_ver,
         )
 
     def _create_flashmla_decode_backend(self):
@@ -221,18 +224,6 @@ class DraftBackendFactory:
         )
 
         return FlashAttentionBackend(self.draft_model_runner, skip_prefill=False)
-
-    def _create_fa4_decode_backend(self):
-        from sglang.srt.layers.attention.flashattention_backend import (
-            FlashAttentionMultiStepBackend,
-        )
-
-        return FlashAttentionMultiStepBackend(
-            self.draft_model_runner,
-            self.topk,
-            self.speculative_num_steps,
-            fa_impl_ver=4,
-        )
 
     def _create_fa4_prefill_backend(self):
         from sglang.srt.layers.attention.flashattention_backend import (
