@@ -1019,9 +1019,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 output1_scales_gate_scalar=layer.output1_scales_gate_scalar,
                 output2_scales_scalar=layer.output2_scales_scalar,
                 use_routing_scales_on_input=True,
-                activation_type=_get_activation_type(
-                    self.moe_runner_config.activation
-                ),
+                activation_type=_get_activation_type(self.moe_runner_config.activation),
             )
 
             return fused_experts_none_to_flashinfer_trtllm_fp8(

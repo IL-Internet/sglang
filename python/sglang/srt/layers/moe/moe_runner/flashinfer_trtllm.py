@@ -27,14 +27,13 @@ from sglang.srt.layers.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
 )
+from sglang.srt.layers.quantization.utils import round_up_to_multiple
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.utils.common import (
     is_cuda_alike,
     is_flashinfer_available,
     next_power_of_2,
 )
-
-from sglang.srt.layers.quantization.utils import round_up_to_multiple
 
 logger = __import__("logging").getLogger(__name__)
 
@@ -50,6 +49,14 @@ elif is_cuda_alike():
     from sglang.jit_kernel.nvfp4 import scaled_fp4_quant as fp4_quantize
 else:
     fp4_quantize = None
+
+
+def _is_gated(layer: Module) -> bool:
+    """Return whether the MoE layer uses a gated activation (default True)."""
+    is_gated = (
+        getattr(layer, "moe_runner_config", None) and layer.moe_runner_config.is_gated
+    )
+    return True if is_gated is None else is_gated
 
 
 def _align_fp8_moe_weights(
@@ -100,12 +107,7 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     """
     from flashinfer import shuffle_matrix_a
 
-    is_gated = (
-        getattr(layer, "moe_runner_config", None)
-        and layer.moe_runner_config.is_gated
-    )
-    if is_gated is None:
-        is_gated = True
+    is_gated = _is_gated(layer)
 
     w13_weight = cast(torch.Tensor, layer.w13_weight)
     w2_weight = cast(torch.Tensor, layer.w2_weight)
@@ -133,8 +135,7 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
         from flashinfer import reorder_rows_for_gated_act_gemm
 
         w13_interleaved_list = [
-            reorder_rows_for_gated_act_gemm(w13_weight[i])
-            for i in range(num_experts)
+            reorder_rows_for_gated_act_gemm(w13_weight[i]) for i in range(num_experts)
         ]
         w13_processed: torch.Tensor = torch.stack(w13_interleaved_list).reshape(
             num_experts, gate_up_dim, hidden
@@ -176,9 +177,13 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     # For gated (SwiGLU): g1_alphas = w1_scale * a1_scale, g1_scale_c = g1_alphas / a2_scale
     # For non-gated (Relu2): g1_scale_c = 1 / a2_scale (no gate dequant contribution)
     if is_gated:
-        output1_scales_scalar = w13_weight_scale * input_scale * (1.0 / activation_scale)
+        output1_scales_scalar = (
+            w13_weight_scale * input_scale * (1.0 / activation_scale)
+        )
     else:
-        output1_scales_scalar = torch.ones_like(w13_weight_scale) * (1.0 / activation_scale)
+        output1_scales_scalar = torch.ones_like(w13_weight_scale) * (
+            1.0 / activation_scale
+        )
     output1_scales_gate_scalar = w13_weight_scale * input_scale
     output2_scales_scalar = activation_scale * w2_weight_scale
 
@@ -245,12 +250,7 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
         shuffle_matrix_sf_a,
     )
 
-    is_gated = (
-        getattr(layer, "moe_runner_config", None)
-        and layer.moe_runner_config.is_gated
-    )
-    if is_gated is None:
-        is_gated = True
+    is_gated = _is_gated(layer)
 
     w13_weight = cast(torch.Tensor, layer.w13_weight).contiguous()
     w2_weight = cast(torch.Tensor, layer.w2_weight).contiguous()
@@ -274,12 +274,10 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
         from flashinfer import reorder_rows_for_gated_act_gemm
 
         w13_interleaved = [
-            reorder_rows_for_gated_act_gemm(w13_weight[i])
-            for i in range(num_experts)
+            reorder_rows_for_gated_act_gemm(w13_weight[i]) for i in range(num_experts)
         ]
         w13_scale_interleaved = [
-            reorder_rows_for_gated_act_gemm(w13_scale[i])
-            for i in range(num_experts)
+            reorder_rows_for_gated_act_gemm(w13_scale[i]) for i in range(num_experts)
         ]
     else:
         w13_interleaved = [w13_weight[i] for i in range(num_experts)]
@@ -417,7 +415,6 @@ def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
         )
     )
 
-
     (
         gemm1_weights_fp4_shuffled,
         gemm1_scales_fp4_shuffled,
@@ -455,9 +452,7 @@ def align_fp4_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     else:
         num_experts = g1_alphas.shape[0]
         g1_scale_c = (
-            w2_input_scale_quant.to(torch.float32)
-            .expand(num_experts)
-            .contiguous()
+            w2_input_scale_quant.to(torch.float32).expand(num_experts).contiguous()
         )
     copy_or_rebind_param(layer, "g1_scale_c", g1_scale_c)
 

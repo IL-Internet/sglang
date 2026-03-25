@@ -1595,9 +1595,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 _get_activation_type,
             )
 
-            activation_type = _get_activation_type(
-                self.moe_runner_config.activation
-            )
+            activation_type = _get_activation_type(self.moe_runner_config.activation)
 
             quant_info = FlashInferTrtllmFp8MoeQuantInfo(
                 w13_weight=layer.w13_weight,
