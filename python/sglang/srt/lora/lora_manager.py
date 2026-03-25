@@ -33,7 +33,7 @@ from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.lora.mem_pool import LoRAMemoryPool
+from sglang.srt.lora.mem_pool import EMPTY_SLOT, LoRAMemoryPool
 from sglang.srt.lora.utils import (
     LoRAType,
     get_normalized_target_modules,
@@ -208,6 +208,14 @@ class LoRAManager:
             del self.loras[lora_ref.lora_id]
             del self.lora_refs[lora_ref.lora_id]
             self.num_pinned_loras -= int(lora_ref.pinned)
+
+            # Release the GPU memory pool slot so that it can be reused by
+            # future adapters.  Without this, the slot occupied by the
+            # unloaded adapter would remain "occupied" forever (ghost uid),
+            # leading to slot exhaustion and eviction-policy crashes
+            # (AssertionError in select_victim) after repeated load/unload
+            # cycles.
+            self.memory_pool.release_lora_slot(lora_ref.lora_id)
         except Exception as e:
             return self.create_lora_update_result(
                 success=False,
