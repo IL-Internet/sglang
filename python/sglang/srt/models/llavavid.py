@@ -122,6 +122,8 @@ class LlavaVidForCausalLM(nn.Module):
             # Embed text inputs
             input_embeds = self.language_model.model.embed_tokens(input_ids)
 
+
+
             # Whether the requests need vision inputs
             max_image_offset = []
             for im in image_inputs:

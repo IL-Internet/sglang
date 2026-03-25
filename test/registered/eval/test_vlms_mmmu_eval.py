@@ -78,10 +78,12 @@ class TestNightlyVLMMmmuEval(unittest.TestCase):
             with self.subTest(model=model_path):
                 process = None
                 try:
+                    other_args = list(model.extra_args or [])
+                    other_args.append("--enforce-piecewise-cuda-graph")
                     process = popen_launch_server(
                         model=model_path,
                         base_url=self.base_url,
-                        other_args=model.extra_args,
+                        other_args=other_args,
                         timeout=NIGHTLY_EVAL_SERVER_TIMEOUT,
                     )
 

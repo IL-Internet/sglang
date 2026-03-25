@@ -173,6 +173,7 @@ class TestVisionChunkedPrefill(CustomTestCase):
             other_args=[
                 "--chunked-prefill-size",
                 f"{chunked_prefill_size}",
+                "--enforce-piecewise-cuda-graph",
             ],
         )
         return process.pid
