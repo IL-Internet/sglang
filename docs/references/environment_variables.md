@@ -27,6 +27,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_TORCH_INFERENCE_MODE` | Control whether to use torch.inference_mode | `false` |
 | `SGLANG_ENABLE_TORCH_COMPILE` | Enable torch.compile | `false` |
 | `SGLANG_SET_CPU_AFFINITY` | Enable CPU affinity setting (often set to `1` in Docker builds) | `false` |
+| `SGLANG_AUTO_NUMA_BIND` | Enable automatic GPU-topology-driven NUMA binding for scheduler processes and HiCache; set to `0` to disable | `true` |
 | `SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN` | Allows the scheduler to overwrite longer context length requests (often set to `1` in Docker builds) | `false` |
 | `SGLANG_IS_FLASHINFER_AVAILABLE` | Control FlashInfer availability check | `true` |
 | `SGLANG_SKIP_P2P_CHECK` | Skip P2P (peer-to-peer) access check | `false` |

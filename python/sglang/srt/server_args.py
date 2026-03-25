@@ -918,6 +918,17 @@ class ServerArgs:
             envs.SGLANG_SPEC_NAN_DETECTION.set(True)
             envs.SGLANG_SPEC_OOB_DETECTION.set(True)
 
+        if self.numa_node is not None:
+            logger.warning(
+                "--numa-node is deprecated. It overrides automatic NUMA detection."
+            )
+
+        if self.disable_hicache_numa_detect:
+            logger.warning(
+                "--disable-hicache-numa-detect is deprecated. "
+                "It disables HiCache automatic NUMA detection and overrides the default automatic policy."
+            )
+
     def _handle_prefill_delayer_env_compat(self):
         if envs.SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE.get():
             self.enable_prefill_delayer = True

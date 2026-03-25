@@ -59,8 +59,7 @@ class HiRadixCache(RadixCache):
     def __init__(self, params: CacheInitParams, server_args: ServerArgs):
         self._enable_metrics_flag = params.enable_metrics
 
-        if not server_args.disable_hicache_numa_detect:
-            bind_to_closest_numa_node_cuda()
+        bind_to_closest_numa_node_cuda(server_args)
 
         self.page_size = params.page_size
         self.kv_cache = params.token_to_kv_pool_allocator.get_kvcache()

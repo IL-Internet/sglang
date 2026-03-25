@@ -1980,34 +1980,32 @@ def set_gpu_proc_affinity(
     nnodes: int,
     gpu_id: int,
 ):
-    # current process
-    pid = os.getpid()
-    p = psutil.Process(pid)
+    del pp_size, tp_size, nnodes
 
-    nnodes_per_tp_group = max(nnodes // pp_size, 1)
-    tp_size_per_node = tp_size // nnodes_per_tp_group
+    try:
+        plan = resolve_gpu_numa_binding_plan(
+            server_args=None,
+            gpu_id=gpu_id,
+            source="cpu_affinity",
+            explicit_cpu_affinity=True,
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to resolve GPU topology for CPU affinity on gpu_id=%s: %s",
+            gpu_id,
+            e,
+        )
+        return
 
-    # total physical cores
-    total_pcores = psutil.cpu_count(logical=False)
-    # physical cores per TP (N.B. more Cores than GPUs on node)
-    num_cores_bind = total_pcores // tp_size_per_node
+    if not plan.should_bind_cpu:
+        logger.warning(
+            "Skip CPU affinity for gpu_id=%s: %s",
+            gpu_id,
+            plan.reason or "no CPU affinity candidates available",
+        )
+        return
 
-    # able to handle multiple DP per node
-    start_cpu_id = (gpu_id * num_cores_bind) % total_pcores
-    end_cpu_id = start_cpu_id + num_cores_bind
-
-    if psutil.cpu_count() != psutil.cpu_count(logical=False):
-        # HT on
-        lower_cpu_ids = [id for id in range(start_cpu_id, end_cpu_id)]
-        upper_cpu_ids = [id + total_pcores for id in range(start_cpu_id, end_cpu_id)]
-        bind_cpu_ids = list(itertools.chain(lower_cpu_ids, upper_cpu_ids))
-    else:
-        # HT off
-        bind_cpu_ids = [id for id in range(start_cpu_id, end_cpu_id)]
-
-    # set cpu_affinity to current process
-    p.cpu_affinity(bind_cpu_ids)
-    logger.info(f"Process {pid} gpu_id {gpu_id} is running on CPUs: {p.cpu_affinity()}")
+    _apply_cpu_affinity(plan, log_prefix="legacy-cpu-affinity")
 
 
 def permute_weight(x: torch.Tensor) -> torch.Tensor:
@@ -3013,7 +3011,7 @@ def parse_lscpu_topology():
     return cpu_info
 
 
-def get_physical_cpus_by_numa():
+def get_physical_cpus_by_numa(*, include_cgroup_limit: bool = True):
     cpu_info = parse_lscpu_topology()
 
     # Map NUMA node -> set of (core_id, socket) to avoid duplicates
@@ -3030,7 +3028,9 @@ def get_physical_cpus_by_numa():
             ] = cpu  # pick first CPU seen for that physical core
 
     # Retrieves CPUs that the current process is allowed to run on
-    cpus_allowed_list = psutil.Process().cpu_affinity()
+    cpus_allowed_list = (
+        psutil.Process().cpu_affinity() if include_cgroup_limit else None
+    )
 
     # Convert to list of physical CPUs per node
     # 0: [0,1,2,...,42]
@@ -3041,8 +3041,11 @@ def get_physical_cpus_by_numa():
     node_to_cpus = {}
     for node, core_to_cpu in physical_by_node.items():
         cpus = sorted(core_to_cpu.values())
-        allowed_cpus = set(cpus).intersection(cpus_allowed_list)
-        node_to_cpus[node] = allowed_cpus
+        if cpus_allowed_list is None:
+            node_to_cpus[node] = set(cpus)
+        else:
+            allowed_cpus = set(cpus).intersection(cpus_allowed_list)
+            node_to_cpus[node] = allowed_cpus
 
     return node_to_cpus
 
@@ -3403,28 +3406,577 @@ def get_device_sm_nvidia_smi():
         return (0, 0)  # Default/fallback value
 
 
+class _NumaBitmask(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_ulong),
+        ("maskp", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+@dataclass(frozen=True)
+class GpuTopologyBindingInfo:
+    logical_gpu_id: int
+    physical_gpu_id: int
+    cpu_affinity_raw: str
+    cpu_affinity: Tuple[int, ...]
+    numa_affinity_raw: str
+    numa_nodes: Tuple[int, ...]
+    gpu_numa_id_raw: str
+
+
+@dataclass(frozen=True)
+class GpuNumaBindingPlan:
+    logical_gpu_id: int
+    physical_gpu_id: int
+    source: str
+    reason: str = ""
+    target_numa_node: Optional[int] = None
+    cpu_candidates: Tuple[int, ...] = ()
+    cpu_affinity_raw: str = "N/A"
+    numa_affinity_raw: str = "N/A"
+    gpu_numa_id_raw: str = "N/A"
+    should_bind_cpu: bool = False
+    should_bind_memory: bool = False
+
+
+@dataclass(frozen=True)
+class GpuNumaBindingResult:
+    plan: GpuNumaBindingPlan
+    cpu_bind_applied: bool
+    memory_policy: Optional[str]
+
+
+_GPU_ROW_RE = re.compile(r"^GPU(\d+)$")
+_PROCESS_NUMA_BIND_STATE: Optional[Tuple[int, int, Optional[int], str]] = None
+
+
 def get_libnuma():
     libnuma = None
 
     for libnuma_so in ["libnuma.so", "libnuma.so.1"]:
         try:
             libnuma = ctypes.CDLL(libnuma_so)
-        except OSError as e:
-            logger.error(f"{e}")
+        except OSError:
             libnuma = None
         if libnuma is not None:
             break
+
+    if libnuma is None:
+        return None
+
+    if getattr(libnuma, "_sglang_numa_configured", False):
+        return libnuma
+
+    libnuma.numa_available.restype = ctypes.c_int
+    libnuma.numa_run_on_node.argtypes = [ctypes.c_int]
+    libnuma.numa_run_on_node.restype = ctypes.c_int
+    libnuma.numa_set_preferred.argtypes = [ctypes.c_int]
+    libnuma.numa_set_preferred.restype = None
+    libnuma.numa_allocate_nodemask.restype = ctypes.POINTER(_NumaBitmask)
+    libnuma.numa_bitmask_setbit.argtypes = [
+        ctypes.POINTER(_NumaBitmask),
+        ctypes.c_uint,
+    ]
+    libnuma.numa_bitmask_setbit.restype = ctypes.POINTER(_NumaBitmask)
+    libnuma.numa_set_membind.argtypes = [ctypes.POINTER(_NumaBitmask)]
+    libnuma.numa_set_membind.restype = None
+    libnuma.numa_get_membind.restype = ctypes.POINTER(_NumaBitmask)
+    libnuma.numa_bitmask_free.argtypes = [ctypes.POINTER(_NumaBitmask)]
+    libnuma.numa_bitmask_free.restype = None
+    if hasattr(libnuma, "numa_set_strict"):
+        libnuma.numa_set_strict.argtypes = [ctypes.c_int]
+        libnuma.numa_set_strict.restype = None
+    if hasattr(libnuma, "numa_set_bind_policy"):
+        libnuma.numa_set_bind_policy.argtypes = [ctypes.c_int]
+        libnuma.numa_set_bind_policy.restype = None
+
+    libnuma._sglang_numa_configured = True
     return libnuma
 
 
-def numa_bind_to_node(node: int):
-    libnuma = get_libnuma()
+@lru_cache(maxsize=1)
+def run_nvidia_smi_topo_m() -> str:
+    result = subprocess.run(
+        ["nvidia-smi", "topo", "-m"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return result.stdout
 
+
+def _parse_index_list(raw_value: str) -> Tuple[int, ...]:
+    raw_value = raw_value.strip()
+    if not raw_value or raw_value.upper() == "N/A":
+        return ()
+
+    values = set()
+    for chunk in raw_value.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            start, end = chunk.split("-", 1)
+            values.update(range(int(start), int(end) + 1))
+        else:
+            values.add(int(chunk))
+    return tuple(sorted(values))
+
+
+def parse_nvidia_smi_topology(
+    topology_output: str,
+) -> Dict[int, GpuTopologyBindingInfo]:
+    header_cols = None
+    gpu_entries = {}
+    cpu_affinity_idx = None
+    numa_affinity_idx = None
+    gpu_numa_id_idx = None
+
+    for line in topology_output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Legend:") or stripped.startswith("NIC Legend:"):
+            break
+
+        cols = re.split(r"\s{2,}", stripped)
+        if header_cols is None:
+            if "CPU Affinity" not in cols:
+                continue
+            header_cols = cols
+            cpu_affinity_idx = header_cols.index("CPU Affinity") + 1
+            numa_affinity_idx = (
+                header_cols.index("NUMA Affinity") + 1
+                if "NUMA Affinity" in header_cols
+                else None
+            )
+            gpu_numa_id_idx = (
+                header_cols.index("GPU NUMA ID") + 1
+                if "GPU NUMA ID" in header_cols
+                else None
+            )
+            continue
+
+        match = _GPU_ROW_RE.match(cols[0])
+        if match is None:
+            continue
+
+        if cpu_affinity_idx is None or len(cols) <= cpu_affinity_idx:
+            raise ValueError(
+                "nvidia-smi topo -m output is missing the CPU Affinity column"
+            )
+
+        physical_gpu_id = int(match.group(1))
+        cpu_affinity_raw = cols[cpu_affinity_idx]
+        numa_affinity_raw = (
+            cols[numa_affinity_idx]
+            if numa_affinity_idx is not None and len(cols) > numa_affinity_idx
+            else "N/A"
+        )
+        gpu_numa_id_raw = (
+            cols[gpu_numa_id_idx]
+            if gpu_numa_id_idx is not None and len(cols) > gpu_numa_id_idx
+            else "N/A"
+        )
+
+        gpu_entries[physical_gpu_id] = GpuTopologyBindingInfo(
+            logical_gpu_id=physical_gpu_id,
+            physical_gpu_id=physical_gpu_id,
+            cpu_affinity_raw=cpu_affinity_raw,
+            cpu_affinity=_parse_index_list(cpu_affinity_raw),
+            numa_affinity_raw=numa_affinity_raw,
+            numa_nodes=_parse_index_list(numa_affinity_raw),
+            gpu_numa_id_raw=gpu_numa_id_raw,
+        )
+
+    if not gpu_entries:
+        raise ValueError("No GPU rows found in nvidia-smi topo -m output")
+
+    return gpu_entries
+
+
+@lru_cache(maxsize=1)
+def get_nvidia_smi_topology_bindings() -> Dict[int, GpuTopologyBindingInfo]:
+    return parse_nvidia_smi_topology(run_nvidia_smi_topo_m())
+
+
+def get_gpu_topology_binding(gpu_id: int) -> GpuTopologyBindingInfo:
+    physical_gpu_id = get_physical_device_id(gpu_id)
+    try:
+        info = get_nvidia_smi_topology_bindings()[physical_gpu_id]
+    except KeyError as e:
+        raise KeyError(
+            f"GPU{physical_gpu_id} is not present in nvidia-smi topo -m output"
+        ) from e
+
+    return GpuTopologyBindingInfo(
+        logical_gpu_id=int(gpu_id),
+        physical_gpu_id=info.physical_gpu_id,
+        cpu_affinity_raw=info.cpu_affinity_raw,
+        cpu_affinity=info.cpu_affinity,
+        numa_affinity_raw=info.numa_affinity_raw,
+        numa_nodes=info.numa_nodes,
+        gpu_numa_id_raw=info.gpu_numa_id_raw,
+    )
+
+
+def _get_numa_nodes_for_cpu_affinity(cpu_ids: Sequence[int]) -> Tuple[int, ...]:
+    if not cpu_ids:
+        return ()
+
+    cpu_set = set(cpu_ids)
+    node_to_cpus = get_physical_cpus_by_numa(include_cgroup_limit=False)
+    matched_nodes = [
+        node
+        for node, cpus in sorted(node_to_cpus.items())
+        if cpu_set.intersection(cpus)
+    ]
+    return tuple(matched_nodes)
+
+
+def _resolve_gpu_numa_node_from_topology(
+    topology: GpuTopologyBindingInfo,
+) -> Optional[int]:
+    if len(topology.numa_nodes) == 1:
+        return topology.numa_nodes[0]
+
+    matched_nodes = _get_numa_nodes_for_cpu_affinity(topology.cpu_affinity)
+    if len(matched_nodes) == 1:
+        return matched_nodes[0]
+
+    return None
+
+
+def resolve_gpu_numa_binding_plan(
+    server_args: Optional["ServerArgs"],
+    gpu_id: int,
+    *,
+    manual_numa_index: Optional[int] = None,
+    source: str,
+    explicit_cpu_affinity: bool = False,
+    for_hicache: bool = False,
+) -> GpuNumaBindingPlan:
+    logical_gpu_id = int(gpu_id)
+    physical_gpu_id = get_physical_device_id(logical_gpu_id)
+
+    if server_args is not None and server_args.numa_node is not None:
+        manual_numa_index = (
+            logical_gpu_id if manual_numa_index is None else manual_numa_index
+        )
+        target_numa_node = server_args.numa_node[manual_numa_index]
+        cpu_candidates = tuple(
+            sorted(
+                get_physical_cpus_by_numa(include_cgroup_limit=False).get(
+                    target_numa_node, set()
+                )
+            )
+        )
+        topology = None
+        try:
+            topology = get_gpu_topology_binding(logical_gpu_id)
+        except Exception:
+            pass
+
+        return GpuNumaBindingPlan(
+            logical_gpu_id=logical_gpu_id,
+            physical_gpu_id=physical_gpu_id,
+            source="manual",
+            reason="--numa-node overrides automatic NUMA detection",
+            target_numa_node=target_numa_node,
+            cpu_candidates=cpu_candidates,
+            cpu_affinity_raw=(
+                topology.cpu_affinity_raw if topology is not None else "N/A"
+            ),
+            numa_affinity_raw=(
+                topology.numa_affinity_raw
+                if topology is not None
+                else str(target_numa_node)
+            ),
+            gpu_numa_id_raw=topology.gpu_numa_id_raw if topology is not None else "N/A",
+            should_bind_cpu=True,
+            should_bind_memory=True,
+        )
+
+    if (
+        for_hicache
+        and server_args is not None
+        and server_args.disable_hicache_numa_detect
+    ):
+        return GpuNumaBindingPlan(
+            logical_gpu_id=logical_gpu_id,
+            physical_gpu_id=physical_gpu_id,
+            source="disabled",
+            reason="--disable-hicache-numa-detect disables automatic HiCache NUMA binding",
+        )
+
+    auto_bind_enabled = envs.SGLANG_AUTO_NUMA_BIND.get()
+    if not auto_bind_enabled and not explicit_cpu_affinity:
+        return GpuNumaBindingPlan(
+            logical_gpu_id=logical_gpu_id,
+            physical_gpu_id=physical_gpu_id,
+            source="disabled",
+            reason=f"{envs.SGLANG_AUTO_NUMA_BIND.name}=0 disables automatic NUMA binding",
+        )
+
+    topology = get_gpu_topology_binding(logical_gpu_id)
+    target_numa_node = (
+        _resolve_gpu_numa_node_from_topology(topology) if auto_bind_enabled else None
+    )
+    reason = ""
+    if auto_bind_enabled and target_numa_node is None:
+        reason = "Unable to determine a unique NUMA node from nvidia-smi topo -m"
+    elif not auto_bind_enabled and explicit_cpu_affinity:
+        reason = "Applying topology-driven CPU affinity only"
+
+    return GpuNumaBindingPlan(
+        logical_gpu_id=logical_gpu_id,
+        physical_gpu_id=physical_gpu_id,
+        source=source,
+        reason=reason,
+        target_numa_node=target_numa_node,
+        cpu_candidates=topology.cpu_affinity,
+        cpu_affinity_raw=topology.cpu_affinity_raw,
+        numa_affinity_raw=topology.numa_affinity_raw,
+        gpu_numa_id_raw=topology.gpu_numa_id_raw,
+        should_bind_cpu=bool(topology.cpu_affinity),
+        should_bind_memory=target_numa_node is not None,
+    )
+
+
+def _log_numa_binding_plan(plan: GpuNumaBindingPlan):
+    logger.info(
+        "GPU NUMA binding plan source=%s logical_gpu=%s physical_gpu=%s numa_node=%s "
+        "cpu_affinity=%s numa_affinity=%s gpu_numa_id=%s reason=%s",
+        plan.source,
+        plan.logical_gpu_id,
+        plan.physical_gpu_id,
+        plan.target_numa_node,
+        plan.cpu_affinity_raw,
+        plan.numa_affinity_raw,
+        plan.gpu_numa_id_raw,
+        plan.reason or "none",
+    )
+
+
+def _apply_cpu_affinity(plan: GpuNumaBindingPlan, *, log_prefix: str) -> bool:
+    pid = os.getpid()
+    process = psutil.Process(pid)
+    current_allowed = sorted(process.cpu_affinity())
+    candidate_cpus = sorted(set(plan.cpu_candidates))
+
+    if not candidate_cpus:
+        logger.warning(
+            "%s skip CPU affinity for logical_gpu=%s physical_gpu=%s: no CPU candidates "
+            "(cpu_affinity=%s numa_node=%s)",
+            log_prefix,
+            plan.logical_gpu_id,
+            plan.physical_gpu_id,
+            plan.cpu_affinity_raw,
+            plan.target_numa_node,
+        )
+        return False
+
+    bind_cpu_ids = sorted(set(candidate_cpus).intersection(current_allowed))
+    if not bind_cpu_ids:
+        logger.warning(
+            "%s failed for logical_gpu=%s physical_gpu=%s: current cgroup CPU set %s "
+            "does not intersect GPU-affine CPUs %s",
+            log_prefix,
+            plan.logical_gpu_id,
+            plan.physical_gpu_id,
+            current_allowed,
+            candidate_cpus,
+        )
+        return False
+
+    try:
+        process.cpu_affinity(bind_cpu_ids)
+    except Exception as e:
+        logger.warning(
+            "%s failed for logical_gpu=%s physical_gpu=%s cpus=%s: %s",
+            log_prefix,
+            plan.logical_gpu_id,
+            plan.physical_gpu_id,
+            bind_cpu_ids,
+            e,
+        )
+        return False
+
+    logger.info(
+        "%s applied for pid=%s logical_gpu=%s physical_gpu=%s cpus=%s "
+        "(cgroup_allowed=%s cpu_affinity=%s numa_node=%s)",
+        log_prefix,
+        pid,
+        plan.logical_gpu_id,
+        plan.physical_gpu_id,
+        bind_cpu_ids,
+        current_allowed,
+        plan.cpu_affinity_raw,
+        plan.target_numa_node,
+    )
+    return True
+
+
+def _bitmask_contains(mask: ctypes.POINTER(_NumaBitmask), bit: int) -> bool:
+    bits_per_word = 8 * ctypes.sizeof(ctypes.c_ulong)
+    word_index = bit // bits_per_word
+    bit_index = bit % bits_per_word
+    mask_ptr = mask.contents.maskp
+    return bool(mask_ptr[word_index] & (1 << bit_index))
+
+
+def _apply_memory_policy_bind_first(node: int) -> Optional[str]:
+    libnuma = get_libnuma()
     if libnuma is None or libnuma.numa_available() < 0:
-        logger.error("numa not available on this system, skip bind action")
+        logger.warning("NUMA is not available on this system, skip memory binding")
+        return None
+
+    mask = libnuma.numa_allocate_nodemask()
+    if not mask:
+        logger.warning(
+            "Failed to allocate a NUMA bitmask for node=%s, falling back to preferred",
+            node,
+        )
     else:
-        libnuma.numa_run_on_node(ctypes.c_int(node))
-        libnuma.numa_set_preferred(ctypes.c_int(node))
+        try:
+            libnuma.numa_bitmask_setbit(mask, node)
+            if hasattr(libnuma, "numa_set_bind_policy"):
+                libnuma.numa_set_bind_policy(1)
+            if hasattr(libnuma, "numa_set_strict"):
+                libnuma.numa_set_strict(1)
+            libnuma.numa_set_membind(mask)
+
+            membind_mask = libnuma.numa_get_membind()
+            try:
+                if membind_mask and _bitmask_contains(membind_mask, node):
+                    logger.info("Applied NUMA memory policy MPOL_BIND to node=%s", node)
+                    return "MPOL_BIND"
+            finally:
+                if membind_mask:
+                    libnuma.numa_bitmask_free(membind_mask)
+        except Exception as e:
+            logger.warning(
+                "Failed to apply NUMA memory policy MPOL_BIND to node=%s: %s",
+                node,
+                e,
+            )
+        finally:
+            libnuma.numa_bitmask_free(mask)
+
+    try:
+        libnuma.numa_set_preferred(node)
+        logger.warning("Falling back to preferred NUMA memory policy for node=%s", node)
+        return "preferred"
+    except Exception as e:
+        logger.warning(
+            "Failed to apply fallback preferred NUMA memory policy for node=%s: %s",
+            node,
+            e,
+        )
+        return None
+
+
+def maybe_apply_gpu_numa_binding(
+    server_args: Optional["ServerArgs"],
+    gpu_id: int,
+    *,
+    source: str,
+    explicit_cpu_affinity: bool = False,
+    for_hicache: bool = False,
+) -> GpuNumaBindingResult:
+    global _PROCESS_NUMA_BIND_STATE
+
+    physical_gpu_id = get_physical_device_id(gpu_id)
+    try:
+        plan = resolve_gpu_numa_binding_plan(
+            server_args,
+            gpu_id,
+            source=source,
+            explicit_cpu_affinity=explicit_cpu_affinity,
+            for_hicache=for_hicache,
+        )
+    except Exception as e:
+        logger.warning(
+            "Skip NUMA binding for logical_gpu=%s physical_gpu=%s: failed to resolve "
+            "GPU topology from nvidia-smi topo -m: %s",
+            gpu_id,
+            physical_gpu_id,
+            e,
+        )
+        return GpuNumaBindingResult(
+            plan=GpuNumaBindingPlan(
+                logical_gpu_id=int(gpu_id),
+                physical_gpu_id=physical_gpu_id,
+                source=source,
+                reason=str(e),
+            ),
+            cpu_bind_applied=False,
+            memory_policy=None,
+        )
+
+    _log_numa_binding_plan(plan)
+
+    current_state = _PROCESS_NUMA_BIND_STATE
+    if (
+        current_state is not None
+        and current_state[0] == os.getpid()
+        and current_state[1] == plan.physical_gpu_id
+        and current_state[2] == plan.target_numa_node
+    ):
+        logger.info(
+            "Skip NUMA binding for logical_gpu=%s physical_gpu=%s: already bound via %s",
+            plan.logical_gpu_id,
+            plan.physical_gpu_id,
+            current_state[3],
+        )
+        return GpuNumaBindingResult(
+            plan=plan,
+            cpu_bind_applied=False,
+            memory_policy=None,
+        )
+
+    cpu_bind_applied = False
+    memory_policy = None
+
+    if plan.should_bind_cpu:
+        cpu_bind_applied = _apply_cpu_affinity(
+            plan, log_prefix=f"{source}-cpu-affinity"
+        )
+    elif plan.reason:
+        logger.info("Skip CPU affinity for logical_gpu=%s: %s", gpu_id, plan.reason)
+
+    if plan.should_bind_memory and plan.target_numa_node is not None:
+        memory_policy = _apply_memory_policy_bind_first(plan.target_numa_node)
+    elif envs.SGLANG_AUTO_NUMA_BIND.get() and source != "cpu_affinity":
+        logger.warning(
+            "Skip NUMA memory binding for logical_gpu=%s physical_gpu=%s: %s",
+            plan.logical_gpu_id,
+            plan.physical_gpu_id,
+            plan.reason or "no NUMA node resolved from nvidia-smi topo -m",
+        )
+
+    if plan.should_bind_cpu or plan.should_bind_memory:
+        _PROCESS_NUMA_BIND_STATE = (
+            os.getpid(),
+            plan.physical_gpu_id,
+            plan.target_numa_node,
+            source,
+        )
+
+    return GpuNumaBindingResult(
+        plan=plan,
+        cpu_bind_applied=cpu_bind_applied,
+        memory_policy=memory_policy,
+    )
+
+
+def numa_bind_to_node(node: int):
+    policy = _apply_memory_policy_bind_first(node)
+    if policy is None:
+        logger.warning(
+            "Skip NUMA bind to node=%s because no memory policy could be applied", node
+        )
 
 
 def json_list_type(value):
@@ -3766,16 +4318,9 @@ def get_system_nvgpu_count() -> int:
     return len(gpu_lines)
 
 
-@lru_cache(maxsize=1)
 def get_device_numa_node_cuda(gpu_id: int = 0) -> int:
     """
-    Retrieve the NUMA node ID of the CPU socket closest to the gpu_id.
-
-    First tries to query nvidia-smi topology. If it returns a single NUMA ID, uses that directly.
-    If it returns multiple NUMA IDs (comma/dash separated), falls back to distributing GPUs
-    evenly across NUMA nodes based on GPU ID intervals.
-
-    For example, with 8 GPUs and 2 NUMA nodes: GPUs 0-3 -> node 0, GPUs 4-7 -> node 1.
+    Retrieve the NUMA node ID that should be used for the given CUDA device.
 
     Returns:
         int: The NUMA node ID (e.g., 0, 1).
@@ -3783,38 +4328,13 @@ def get_device_numa_node_cuda(gpu_id: int = 0) -> int:
     Raises:
         RuntimeError: If device information cannot be retrieved.
     """
-
-    physical_device_id = get_physical_device_id(gpu_id)
-
-    # Query NUMA topology from nvidia-smi
-    result = subprocess.run(
-        ["nvidia-smi", "topo", "-C", "-i", str(physical_device_id)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-
-    output_line = result.stdout.strip()
-    prefix = "NUMA IDs of closest CPU:"
-
-    if output_line.startswith(prefix):
-        numa_id_str = output_line[len(prefix) :].strip()
-        if numa_id_str.isdigit():
-            return int(numa_id_str)
-
-    # Fall back: distribute GPUs evenly across NUMA nodes
-    numa_count = get_numa_node_count()
-    gpu_count = get_system_nvgpu_count()
-
-    if gpu_count >= numa_count:
-        gpus_per_numa = gpu_count // numa_count  # >= 1
-        numa_node = physical_device_id // gpus_per_numa  # 0 ~ numa_count - 1
-    else:
-        logger.warning(
-            f"GPU count {gpu_count} is less than NUMA count {numa_count}. Using first NUMA node."
+    topology = get_gpu_topology_binding(gpu_id)
+    numa_node = _resolve_gpu_numa_node_from_topology(topology)
+    if numa_node is None:
+        raise RuntimeError(
+            f"Unable to determine a unique NUMA node for GPU{topology.physical_gpu_id} "
+            "from nvidia-smi topo -m"
         )
-        numa_node = 0
-
     return numa_node
 
 
@@ -3852,12 +4372,17 @@ def nvgpu_available() -> bool:
     return True
 
 
-def bind_to_closest_numa_node_cuda():
+def bind_to_closest_numa_node_cuda(server_args: Optional["ServerArgs"] = None):
     """
     Bind the current process to the NUMA node closest to the active CUDA device.
 
-    Uses `numa` library calls via ctypes to set the CPU affinity of the process.
+    Reuses the unified GPU NUMA binder so HiCache follows the same precedence and
+    environment-variable behavior as subprocess startup.
     """
-    if is_numa_available() and nvgpu_available():
-        node_id = get_current_device_numa_node_cuda()
-        numa_bind_to_node(node_id)
+    if nvgpu_available():
+        maybe_apply_gpu_numa_binding(
+            server_args=server_args,
+            gpu_id=torch.cuda.current_device(),
+            source="hicache",
+            for_hicache=True,
+        )
