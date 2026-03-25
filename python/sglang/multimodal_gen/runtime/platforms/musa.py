@@ -150,29 +150,33 @@ class MusaPlatformBase(Platform):
         head_size: int,
         dtype: torch.dtype,
     ) -> str:
-        target_backend = selected_backend
+        target_backend: AttentionBackendEnum | None = None
 
-        if target_backend in (AttentionBackendEnum.FA, None):
-            # Default to FA on MUSA when mate is available
+        if selected_backend == AttentionBackendEnum.TORCH_SDPA:
+            logger.info("Using Torch SDPA backend")
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.SDPABackend"
+        elif selected_backend in [
+            AttentionBackendEnum.FA,
+        ]:
             target_backend = AttentionBackendEnum.FA
-        elif target_backend == AttentionBackendEnum.TORCH_SDPA:
-            pass  # explicit SDPA selection
+        elif selected_backend:
+            raise ValueError(f"Invalid attention backend for {cls.device_name}")
         else:
-            logger.warning(
-                "Attention backend %s is not supported on MUSA, "
-                "falling back to auto-selection.",
-                target_backend,
-            )
             target_backend = AttentionBackendEnum.FA
 
-        if target_backend == AttentionBackendEnum.FA:
-            if dtype not in (torch.float16, torch.bfloat16):
-                logger.info(
-                    "Cannot use FlashAttention backend for dtype other than "
-                    "torch.float16 or torch.bfloat16."
-                )
-                target_backend = AttentionBackendEnum.TORCH_SDPA
+        # Ensure we have a target backend selected before validation/fallback.
+        if target_backend is None:
+            target_backend = AttentionBackendEnum.FA
 
+        if dtype not in (torch.float16, torch.bfloat16):
+            logger.info(
+                "Cannot use FlashAttention backend for dtype other than "
+                "torch.float16 or torch.bfloat16."
+            )
+            target_backend = AttentionBackendEnum.TORCH_SDPA
+
+        # FlashAttn is valid for the model, checking if the package is
+        # installed.
         if target_backend == AttentionBackendEnum.FA:
             try:
                 from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (  # noqa: F401
@@ -188,16 +192,18 @@ class MusaPlatformBase(Platform):
                     target_backend = AttentionBackendEnum.TORCH_SDPA
             except ImportError:
                 logger.info(
-                    "Cannot use FlashAttention backend because mate "
-                    "is not installed. Falling back to Torch SDPA."
+                    "Cannot use FlashAttention backend because the "
+                    "flash_attn package is not found. "
+                    "Make sure that flash_attn was built and installed "
+                    "(on by default)."
                 )
                 target_backend = AttentionBackendEnum.TORCH_SDPA
 
         if target_backend == AttentionBackendEnum.TORCH_SDPA:
-            logger.info("Using Torch SDPA backend.")
+            logger.info("Using Torch SDPA backend")
             return "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.SDPABackend"
 
-        logger.info("Using FlashAttention (FA3 via mate) backend on MUSA.")
+        logger.info("Using FlashAttention (FA3) backend on MUSA")
         return "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.FlashAttentionBackend"
 
     @classmethod
