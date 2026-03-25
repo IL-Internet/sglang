@@ -772,3 +772,32 @@ class LoRAMemoryPool:
 
     def get_buffer_id(self, lora_uid: str):
         return self.uid_to_buffer_id[lora_uid]
+
+    def release_lora_slot(self, uid: Optional[str]) -> None:
+        """
+        Release the GPU buffer slot occupied by the given LoRA adapter uid.
+
+        This must be called when an adapter is explicitly unloaded so that:
+        1. The slot is marked as EMPTY_SLOT and can be reused by future adapters.
+        2. The eviction policy stops tracking the uid, preventing a crash
+           when the eviction logic encounters an unloaded adapter that is no
+           longer present in its internal access/insertion order.
+
+        Note: ``None`` is a valid uid representing the base model; it is never
+        assigned a dedicated slot, so this method is a no-op for ``None``.
+
+        Args:
+            uid: The LoRA adapter uid to release.
+        """
+        if uid is None:
+            return
+
+        if uid in self.uid_to_buffer_id:
+            buffer_id = self.uid_to_buffer_id.pop(uid)
+            self.buffer_id_to_uid[buffer_id] = EMPTY_SLOT
+            logger.debug(f"Released LoRA slot {buffer_id} for adapter {uid}.")
+
+        # Always remove from eviction policy to avoid ghost-uid crashes even if
+        # the adapter was never actually loaded into the GPU buffer (e.g., it
+        # was loaded on CPU only and never used in a batch).
+        self.eviction_policy.remove(uid)
