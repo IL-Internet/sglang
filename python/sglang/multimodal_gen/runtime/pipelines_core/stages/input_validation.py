@@ -195,7 +195,13 @@ class InputValidationStage(PipelineStage):
             # User-specified width/height controls the target area (scale),
             # capped by max_area. Aspect ratio always comes from the
             # condition image for I2V.
-            if batch.width is not None and batch.height is not None:
+            if batch.width is not None or batch.height is not None:
+                # If one dimension is provided, calculate the other based on the image's aspect ratio.
+                if batch.width is None:
+                    batch.width = round(batch.height / aspect_ratio)
+                elif batch.height is None:
+                    batch.height = round(batch.width * aspect_ratio)
+
                 target_area = min(batch.width * batch.height, max_area)
                 if batch.width * batch.height > max_area:
                     logger.warning(
