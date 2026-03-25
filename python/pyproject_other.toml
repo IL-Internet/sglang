@@ -147,10 +147,13 @@ diffusion_mps = [
 test = [
   "accelerate",
   "expecttest",
+  "human-eval",
   "gguf",
   "jsonlines",
   "matplotlib",
   "pandas",
+  "peft",
+  "polars",
   "peft>=0.18.0",
   "pytest",
   "sentence_transformers",
