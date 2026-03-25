@@ -2362,7 +2362,7 @@ class ServerArgs:
         # MUSA platforms compatible backends
         if is_musa() and self.attention_backend == "fa3":
             logger.warning(
-                "FA3 attention backend on MUSA only supports a page_size of 64, change page_size to 64."
+                "FA3 attention backend on MUSA ignores any user-provided page_size and enforces a fixed value of 64."
             )
             self.page_size = 64
 

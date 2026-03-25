@@ -431,6 +431,23 @@ class FlashAttentionBackend(AttentionBackend):
                 model_runner.model_config.full_attention_interval
             )
 
+    def get_flash_attention_context(self, layer, prefix, max_seqlen_k, can_run_tbo):
+        if not _is_musa:
+            return nullcontext()
+        return FlashAttentionContextManager(
+            FlashAttentionContext(
+                device=self.device,
+                use_mla=self.use_mla,
+                num_hidden_layers=self.num_hidden_layers,
+                first_k_dense_replace=self.first_k_dense_replace,
+                full_attention_interval=self.full_attention_interval,
+                layer=layer,
+                prefix=prefix,
+                max_seqlen_k=max_seqlen_k,
+                can_run_tbo=can_run_tbo,
+            )
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         metadata = FlashAttentionMetadata()
@@ -910,26 +927,9 @@ class FlashAttentionBackend(AttentionBackend):
             cu_seqlens_k = metadata.cu_seqlens_k
             max_seqlen_k = metadata.max_seq_len_k
 
-        # Create MUSA flash attention context manager (or nullcontext for CUDA)
-        musa_ctx = (
-            FlashAttentionContextManager(
-                FlashAttentionContext(
-                    device=self.device,
-                    use_mla=self.use_mla,
-                    num_hidden_layers=self.num_hidden_layers,
-                    first_k_dense_replace=self.first_k_dense_replace,
-                    full_attention_interval=self.full_attention_interval,
-                    layer=layer,
-                    prefix="forward_extend",
-                    max_seqlen_k=max_seqlen_k,
-                    can_run_tbo=forward_batch.can_run_tbo,
-                )
-            )
-            if _is_musa
-            else nullcontext()
-        )
-
-        with musa_ctx:
+        with self.get_flash_attention_context(
+            layer, "forward_extend", max_seqlen_k, forward_batch.can_run_tbo
+        ):
             return self._forward_extend_impl(
                 q=q,
                 k=k,
@@ -1327,26 +1327,9 @@ class FlashAttentionBackend(AttentionBackend):
         if sinks is not None:
             kwargs["sinks"] = sinks
 
-        # Create MUSA flash attention context manager (or nullcontext for CUDA)
-        musa_ctx = (
-            FlashAttentionContextManager(
-                FlashAttentionContext(
-                    device=self.device,
-                    use_mla=self.use_mla,
-                    num_hidden_layers=self.num_hidden_layers,
-                    first_k_dense_replace=self.first_k_dense_replace,
-                    full_attention_interval=self.full_attention_interval,
-                    layer=layer,
-                    prefix="forward_decode",
-                    max_seqlen_k=metadata.max_seq_len_k,
-                    can_run_tbo=forward_batch.can_run_tbo,
-                )
-            )
-            if _is_musa
-            else nullcontext()
-        )
-
-        with musa_ctx:
+        with self.get_flash_attention_context(
+            layer, "forward_decode", metadata.max_seq_len_k, forward_batch.can_run_tbo
+        ):
             return self._forward_decode_impl(
                 q=q,
                 layer=layer,
@@ -1574,6 +1557,11 @@ class FlashAttentionBackend(AttentionBackend):
                 num_splits=self.num_splits,
             )
             if use_cascade_attn:
+                if _is_musa:
+                    update_flash_attention_context(
+                        prefix="forward_decode_use_cascade_attn",
+                        max_seqlen_k=self.forward_metadata_spec_decode_expand.max_seq_len_k,
+                    )
                 o, softmax_lse, *rest = result
                 o_expand, softmax_lse_expand, *rest_expand = flash_attn_with_kvcache(
                     q=q_rope,
