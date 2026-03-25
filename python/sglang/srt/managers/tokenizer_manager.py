@@ -32,6 +32,7 @@ from http import HTTPStatus
 from typing import Any, Awaitable, Dict, List, Optional, Tuple, Union
 
 import fastapi
+import torch
 import uvloop
 import zmq
 import zmq.asyncio
@@ -45,6 +46,7 @@ from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
 from sglang.srt.managers.async_mm_data_processor import AsyncMMDataProcessor
 from sglang.srt.managers.disagg_service import start_disagg_service
+from sglang.srt.managers.embed_types import TokenEmbeddingOverrides
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -171,6 +173,44 @@ class InputFormat(Enum):
     SINGLE_STRING = 1  # Regular single text like "Hello world"
     BATCH_STRINGS = 2  # Regular batch like ["Hello", "World"]
     CROSS_ENCODER_PAIRS = 3  # Cross-encoder pairs like [["query", "document"]]
+
+
+def _resolve_embed_overrides(
+    input_ids: List[int],
+    token_id: int,
+    embed_overrides: List[List[float]],
+    hidden_size: int,
+) -> TokenEmbeddingOverrides:
+    """Resolve token-ID-based embedding overrides to position-based overrides.
+
+    Finds all positions where ``token_id`` appears in ``input_ids`` and pairs
+    them with the provided embedding vectors (one per occurrence, in order).
+
+    Returns a ``TokenEmbeddingOverrides`` with pinned-memory tensors ready
+    for GPU transfer.
+    """
+    if not embed_overrides:
+        raise ValueError("embed_overrides must not be empty.")
+    positions = [i for i, tid in enumerate(input_ids) if tid == token_id]
+    if not positions:
+        raise ValueError(
+            f"embed_override_token_id {token_id} not found in the tokenized input. "
+            f"Ensure the input text contains placeholder token(s) that tokenize to this ID."
+        )
+    if len(positions) != len(embed_overrides):
+        raise ValueError(
+            f"embed_override_token_id {token_id} appears {len(positions)} time(s) "
+            f"in input_ids, but {len(embed_overrides)} embedding vector(s) were provided. "
+            f"These counts must match."
+        )
+    for i, e in enumerate(embed_overrides):
+        if len(e) != hidden_size:
+            raise ValueError(
+                f"embed_overrides[{i}] has dimension {len(e)}, "
+                f"expected {hidden_size} (model hidden_size)."
+            )
+    embeds = [torch.tensor(e, dtype=torch.float32) for e in embed_overrides]
+    return TokenEmbeddingOverrides.create_stacked(embeds, positions, pin_memory=True)
 
 
 class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixin):
@@ -706,6 +746,20 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
                     input_text, is_cross_encoder_request
                 )
 
+        if getattr(obj, "embed_overrides", None) is not None:
+            if not self.server_args.disable_radix_cache:
+                raise ValueError(
+                    "embed_overrides is provided while disable_radix_cache is False. "
+                    "Please add `--disable-radix-cache` when you launch the server "
+                    "if you want to use embed_overrides."
+                )
+            if self.server_args.chunked_prefill_size != -1:
+                raise ValueError(
+                    "embed_overrides is not compatible with chunked prefill. "
+                    "Please add `--chunked-prefill-size -1` when you launch the server "
+                    "if you want to use embed_overrides."
+                )
+
         if self.mm_processor and obj.contains_mm_input():
             if obj.image_data is not None and not isinstance(obj.image_data, list):
                 obj.image_data = [obj.image_data]
@@ -949,6 +1003,16 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
         sampling_params.normalize(self.tokenizer)
         sampling_params.verify(self.model_config.vocab_size)
 
+        # Resolve token-ID-based embedding overrides to position-based overrides
+        resolved_embed_overrides = None
+        if getattr(obj, "embed_overrides", None) is not None:
+            resolved_embed_overrides = _resolve_embed_overrides(
+                input_ids,
+                obj.embed_override_token_id,
+                obj.embed_overrides,
+                self.model_config.hidden_size,
+            )
+
         # Build return object
         if isinstance(obj, GenerateReqInput):
             session_params = (
@@ -972,6 +1036,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
                 bootstrap_room=obj.bootstrap_room,
                 lora_id=obj.lora_id,
                 input_embeds=input_embeds,
+                embed_overrides=resolved_embed_overrides,
                 session_params=session_params,
                 custom_logit_processor=obj.custom_logit_processor,
                 require_reasoning=obj.require_reasoning,
@@ -992,6 +1057,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
                 mm_inputs,
                 token_type_ids,
                 sampling_params,
+                embed_overrides=resolved_embed_overrides,
                 rid=obj.rid,
                 priority=obj.priority,
                 dimensions=obj.dimensions,

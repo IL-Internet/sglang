@@ -136,6 +136,8 @@ class OpenAIServingEmbedding(OpenAIServingBase):
             routing_key=self.extract_routing_key(raw_request),
             dimensions=request.dimensions,
             lora_path=lora_path,
+            embed_override_token_id=request.embed_override_token_id,
+            embed_overrides=request.embed_overrides,
         )
 
         return adapted_request, request

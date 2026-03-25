@@ -180,6 +180,29 @@ class ServingEmbeddingTestCase(unittest.TestCase):
         self.assertIsNone(adapted_request.image_data[1])
         # self.assertEqual(adapted_request.rid, "test-id")
 
+    def test_convert_request_with_embed_overrides(self):
+        """Test that embed_override fields are passed through to internal request."""
+        req = EmbeddingRequest(
+            model="test-model",
+            input="hello <placeholder> world",
+            embed_override_token_id=50,
+            embed_overrides=[[0.1, 0.2, 0.3]],
+        )
+        adapted_request, _ = self.serving_embedding._convert_to_internal_request(req)
+
+        self.assertIsInstance(adapted_request, EmbeddingReqInput)
+        self.assertEqual(adapted_request.embed_override_token_id, 50)
+        self.assertEqual(adapted_request.embed_overrides, [[0.1, 0.2, 0.3]])
+
+    def test_convert_request_without_embed_overrides(self):
+        """Test that embed_override fields default to None."""
+        adapted_request, _ = self.serving_embedding._convert_to_internal_request(
+            self.basic_req
+        )
+
+        self.assertIsNone(adapted_request.embed_override_token_id)
+        self.assertIsNone(adapted_request.embed_overrides)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -49,6 +49,8 @@ class OpenAIServingScore(OpenAIServingBase):
                 label_token_ids=request.label_token_ids,
                 apply_softmax=request.apply_softmax,
                 item_first=request.item_first,
+                embed_override_token_id=request.embed_override_token_id,
+                embed_overrides=request.embed_overrides,
                 request=raw_request,
             )
 
