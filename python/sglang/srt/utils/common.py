@@ -956,19 +956,18 @@ def suppress_other_loggers():
 
 
 def assert_pkg_version(pkg: str, min_version: str, message: str):
-    pass
-    # try:
-    #     installed_version = version(pkg)
-    #     if pkg_version.parse(installed_version) < pkg_version.parse(min_version):
-    #         raise Exception(
-    #             f"{pkg} is installed with version {installed_version}, which "
-    #             f"is less than the minimum required version {min_version}. " + message
-    #         )
-    # except PackageNotFoundError:
-    #     raise Exception(
-    #         f"{pkg} with minimum required version {min_version} is not installed. "
-    #         + message
-    #     )
+    try:
+        installed_version = version(pkg)
+        if pkg_version.parse(installed_version) < pkg_version.parse(min_version):
+            raise Exception(
+                f"{pkg} is installed with version {installed_version}, which "
+                f"is less than the minimum required version {min_version}. " + message
+            )
+    except PackageNotFoundError:
+        raise Exception(
+            f"{pkg} with minimum required version {min_version} is not installed. "
+            + message
+        )
 
 
 def check_pkg_version_at_least(pkg: str, min_version: str) -> bool:
