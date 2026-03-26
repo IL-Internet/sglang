@@ -7,6 +7,8 @@ import time
 import unittest
 from types import SimpleNamespace
 
+import torch
+
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.run_eval import run_eval
 from sglang.test.test_utils import (
@@ -20,6 +22,7 @@ from sglang.test.test_utils import (
 _is_hip = is_hip()
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestHiCache(CustomTestCase):
     @classmethod
     def setUpClass(cls):

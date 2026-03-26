@@ -1,5 +1,7 @@
 import unittest
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -17,6 +19,7 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=100, suite="stage-b-test-large-1-gpu")
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestEagleConstrainedDecoding(
     CustomTestCase, RegexConstrainedMixin, JSONConstrainedMixin
 ):
@@ -78,6 +81,7 @@ class TestEagleConstrainedDecoding(
         kill_process_tree(cls.process.pid)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestEagleConstrainedDecodingV2(TestEagleConstrainedDecoding):
     spec_v2 = True
 

@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace
 
 import requests
+import torch
 
 from sglang.benchmark.utils import get_tokenizer
 from sglang.srt.utils import is_hip, kill_process_tree
@@ -29,6 +30,7 @@ from sglang.test.test_utils import (
 _is_hip = is_hip()
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class HiCacheEvalMixin:
     """Mixin class containing common HiCache evaluation test methods"""
 
@@ -45,6 +47,7 @@ class HiCacheEvalMixin:
         self.assertGreaterEqual(metrics["score"], self.expected_mmlu_score)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class HiCacheMGSMEvalMixin:
     """Mixin for tests that also run MGSM evaluation"""
 
@@ -61,6 +64,7 @@ class HiCacheMGSMEvalMixin:
         self.assertGreater(metrics["score"], 0.8)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class HiCacheBaseServer(CustomTestCase):
     """Base class for HiCache tests with configurable server setup"""
 
@@ -89,6 +93,7 @@ class HiCacheBaseServer(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestHiCacheStandard(HiCacheBaseServer, HiCacheEvalMixin):
     """Standard HiCache configuration tests"""
 
@@ -103,6 +108,7 @@ class TestHiCacheStandard(HiCacheBaseServer, HiCacheEvalMixin):
     expected_mmlu_score = 0.65
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestHiCacheMLA(HiCacheBaseServer, HiCacheEvalMixin, HiCacheMGSMEvalMixin):
     """HiCache with MLA model tests"""
 
@@ -114,6 +120,7 @@ class TestHiCacheMLA(HiCacheBaseServer, HiCacheEvalMixin, HiCacheMGSMEvalMixin):
     expected_mmlu_score = 0.5
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 @unittest.skipIf(is_hip(), "Disabled for AMD-aiter")
 class TestHiCacheEagle(HiCacheBaseServer, HiCacheEvalMixin):
     """HiCache with EAGLE speculative decoding tests"""
@@ -165,6 +172,7 @@ class TestHiCacheEagle(HiCacheBaseServer, HiCacheEvalMixin):
         self.assertGreater(avg_spec_accept_length, 2.26)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestHiCachePage(HiCacheBaseServer, HiCacheEvalMixin):
     """HiCache with custom page size tests"""
 

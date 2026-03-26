@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace
 
 import requests
+import torch
 
 from sglang.bench_one_batch_server import BenchArgs as OneBatchBenchArgs
 from sglang.srt.server_args import ServerArgs
@@ -34,6 +35,7 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=500, suite="stage-c-test-4-gpu-h100")
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestPPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -97,6 +99,7 @@ class TestPPAccuracy(unittest.TestCase):
         assert len(output_top_logprobs) == 16
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestDPAttentionDP2PP2(CustomTestCase):
     @classmethod
     def setUpClass(cls):
@@ -136,6 +139,7 @@ class TestDPAttentionDP2PP2(CustomTestCase):
         self.assertGreater(metrics["score"], 0.8)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestQwenVLPPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -191,6 +195,7 @@ class TestQwenVLPPAccuracy(unittest.TestCase):
         self.assertGreater(metrics["score"], 0.26)
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestQwenPPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -244,6 +249,7 @@ class TestQwenPPAccuracy(unittest.TestCase):
         )
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestQwenPPTieWeightsAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -298,6 +304,7 @@ class TestQwenPPTieWeightsAccuracy(unittest.TestCase):
         )
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestQwenMoePPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -350,6 +357,7 @@ class TestQwenMoePPAccuracy(unittest.TestCase):
         )
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestQwen35PPAccuracy(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -404,6 +412,7 @@ class TestQwen35PPAccuracy(unittest.TestCase):
         )
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestFixedBugs(unittest.TestCase):
     def test_chunked_prefill_with_small_bs(self):
         model = DEFAULT_MODEL_NAME_FOR_TEST
@@ -433,6 +442,7 @@ class TestFixedBugs(unittest.TestCase):
         )
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 @unittest.skipIf(
     is_in_ci(), "Skipping GLM41V PP accuracy test before it gets more stable"
 )

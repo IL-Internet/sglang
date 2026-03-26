@@ -1,5 +1,7 @@
 import unittest
 
+import torch
+
 from sglang.srt.utils import is_blackwell
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.gsm8k_accuracy_kit import GSM8KMixin
@@ -8,24 +10,28 @@ from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 register_cuda_ci(est_time=132, suite="stage-b-test-large-2-gpu")
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestNvidiaNemotronNanoV2BF16(GSM8KMixin, DefaultServerBase):
     model = "nvidia/NVIDIA-Nemotron-Nano-9B-v2"
     gsm8k_accuracy_thres = 0.87
     other_args = ["--max-mamba-cache-size", "256"]
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestNvidiaNemotronNanoV2BF16PP(GSM8KMixin, DefaultServerBase):
     model = "nvidia/NVIDIA-Nemotron-Nano-9B-v2"
     gsm8k_accuracy_thres = 0.87
     other_args = ["--max-mamba-cache-size", "256", "--pp-size", "2"]
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestNvidiaNemotronNanoV2FP8(GSM8KMixin, DefaultServerBase):
     gsm8k_accuracy_thres = 0.87
     model = "nvidia/NVIDIA-Nemotron-Nano-9B-v2-FP8"
     other_args = ["--max-mamba-cache-size", "256"]
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 @unittest.skipIf(not is_blackwell(), "NVFP4 only supported on blackwell")
 class TestNvidiaNemotronNanoV2NVFP4(GSM8KMixin, DefaultServerBase):
     gsm8k_accuracy_thres = 0.855
@@ -33,6 +39,7 @@ class TestNvidiaNemotronNanoV2NVFP4(GSM8KMixin, DefaultServerBase):
     other_args = ["--max-mamba-cache-size", "256"]
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 @unittest.skip(
     "STANDALONE speculative decoding does not yet support target and draft models "
     "with different hidden sizes (Nemotron-9B: 4480, Llama-3.2-1B: 2048)"
@@ -62,6 +69,7 @@ class TestNvidiaNemotronNanoV2SpeculativeDecoding(GSM8KMixin, DefaultServerBase)
     ]
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 @unittest.skip(
     "STANDALONE speculative decoding does not yet support target and draft models "
     "with different hidden sizes (Nemotron-9B: 4480, Llama-3.2-1B: 2048)"
