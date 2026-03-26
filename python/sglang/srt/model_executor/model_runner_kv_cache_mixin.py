@@ -142,7 +142,8 @@ class ModelRunnerKVCacheMixin:
         post_model_load_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
-            distributed=get_world_group().world_size > 1,
+            distributed=get_world_group().world_size > 1
+            and not self.server_args.mooncake_extend_group,
             cpu_group=get_world_group().cpu_group,
         )
 
