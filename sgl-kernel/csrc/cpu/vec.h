@@ -113,12 +113,34 @@ inline __m512bh cvt_e4m3_bf16_intrinsic_with_denorm(__m256i fp8_vec) {
       _mm512_slli_epi16(_mm512_and_si512(x, _mm512_set1_epi16(128)), 8)));
 }
 
+inline __m256i cvt_bf16_e5m2_rne_intrinsic(__m512i bf16_vec) {
+  const __m512i vnaninf = _mm512_set1_epi16(0x7c00);
+  const __m512i vrneadd = _mm512_set1_epi16(0x007f);
+  const __m512i vfixup = _mm512_set1_epi16(0x0001);
+  const __m512i vfixupmask = _mm512_set1_epi16(0x0100);
+  __m512 b = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(bf16_vec, 0));
+  __m512 a = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(bf16_vec, 1));
+
+  __m256i ah_ = _mm512_cvtps_ph(a, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  __m256i bh_ = _mm512_cvtps_ph(b, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  const __m512i a_ = _mm512_inserti64x4(_mm512_inserti64x4(_mm512_setzero_si512(), bh_, 0), ah_, 1);
+  const __mmask32 maska1_ = _mm512_cmp_epi16_mask(_mm512_and_si512(a_, vnaninf), vnaninf, _MM_CMPINT_NE);
+  const __mmask32 maska2_ = _mm512_cmp_epi16_mask(_mm512_and_si512(a_, vfixupmask), vfixupmask, _MM_CMPINT_EQ);
+  __m512i a_rne_ = _mm512_mask_add_epi16(a_, maska1_, a_, _mm512_mask_add_epi16(vrneadd, maska2_, vrneadd, vfixup));
+  a_rne_ = _mm512_srli_epi16(a_rne_, 8);
+  return _mm512_cvtepi16_epi8(a_rne_);
+}
+
 inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 #ifdef SGLANG_CPU_FP8_CVT_FTZ
   return cvt_e4m3_bf16_intrinsic_no_nan(a);
 #else
   return cvt_e4m3_bf16_intrinsic_with_denorm(a);
 #endif
+}
+
+inline __m256i CVT_BF16_TO_FP8(__m512i a) {
+  return cvt_bf16_e5m2_rne_intrinsic(a);
 }
 
 // faster version of float8_e4m3fn conversion to bfloat16
@@ -187,6 +209,56 @@ quantize_row_int8(uint8_t* __restrict__ Aq, float& As, const scalar_t* __restric
   As = scale;
 }
 
+template <typename scalar_t>
+inline void quantize_tensor_fp8(
+    at::Float8_e4m3fn* __restrict__ Aq,
+    float& As,
+    const scalar_t* __restrict__ A,
+    int64_t B,
+    int64_t M,
+    int64_t K,
+    int64_t strideB_Aq,
+    int64_t strideB_A,
+    int64_t strideM_Aq,
+    int64_t strideM_A,
+    float eps = 1e-12) {
+  std::atomic<float> amax{0.0f};
+  at::parallel_for(0, B * M, 0, [&](int64_t begin, int64_t end) {
+    int64_t b{0}, m{0};
+    data_index_init(begin, b, B, m, M);
+    float local_amax = 0.0f;
+    for (int64_t idx = begin; idx < end; ++idx) {
+      for (int64_t k = 0; k < K; ++k) {
+        const float val = static_cast<float>(A[b * strideB_A + m * strideM_A + k]);
+        local_amax = std::max(local_amax, std::abs(val));
+      }
+      data_index_step(b, B, m, M);
+    }
+    float current_max = amax.load();
+    while (local_amax > current_max && !amax.compare_exchange_weak(current_max, local_amax)) {
+    }
+  });
+  const float scale = std::max(amax.load() / FP8_MAX, eps);
+  const float inv_scale = 1 / scale;
+  at::parallel_for(0, B * M, 0, [&](int64_t begin, int64_t end) {
+    int64_t b{0}, m{0};
+    data_index_init(begin, b, B, m, M);
+    for (int64_t idx = begin; idx < end; ++idx) {
+      for (int64_t k = 0; k < K; ++k) {
+        float val = static_cast<float>(A[b * strideB_A + m * strideM_A + k]) * inv_scale;
+        if (val < FP8_MIN) {
+          val = FP8_MIN;
+        } else if (val > FP8_MAX) {
+          val = FP8_MAX;
+        }
+        Aq[b * strideB_Aq + m * strideM_Aq + k] = static_cast<at::Float8_e4m3fn>(val);
+      }
+      data_index_step(b, B, m, M);
+    }
+  });
+  As = scale;
+}
+
 #if defined(CPU_CAPABILITY_AVX512)
 template <>
 inline void quantize_row_int8<at::BFloat16>(
@@ -225,6 +297,116 @@ inline void quantize_row_int8<at::BFloat16>(
   }
   As = scale;
 }
+
+template <>
+inline void quantize_tensor_fp8(
+    at::Float8_e4m3fn* __restrict__ Aq,
+    float& As,
+    const at::BFloat16* __restrict__ A,
+    int64_t B,
+    int64_t M,
+    int64_t K,
+    int64_t strideB_Aq,
+    int64_t strideB_A,
+    int64_t strideM_Aq,
+    int64_t strideM_A,
+    float eps) {
+  constexpr int64_t kVecSize = 32;
+  const __m512 vabs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+
+  // Phase 1: Find global max_abs with vectorization and proper thread-local reduction
+  std::atomic<float> global_max_abs{0.0f};
+
+  at::parallel_for(0, B * M, 0, [&](int64_t begin, int64_t end) {
+    int64_t b{0}, m{0};
+    data_index_init(begin, b, B, m, M);
+    float local_max = 0.0f;
+
+    for (int64_t idx = begin; idx < end; ++idx) {
+      const at::BFloat16* __restrict__ input_ptr = A + b * strideB_A + m * strideM_A;
+
+      __m512 vmax0 = _mm512_setzero_ps();
+      __m512 vmax1 = _mm512_setzero_ps();
+      int64_t k = 0;
+
+      for (; k <= K - kVecSize; k += kVecSize) {
+        __m512i bf16_data = _mm512_loadu_si512((__m512i*)(input_ptr + k));
+        __m512 f0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(bf16_data, 0));
+        __m512 f1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(bf16_data, 1));
+
+        f0 = _mm512_and_ps(f0, vabs_mask);
+        f1 = _mm512_and_ps(f1, vabs_mask);
+
+        vmax0 = _mm512_max_ps(vmax0, f0);
+        vmax1 = _mm512_max_ps(vmax1, f1);
+      }
+
+      local_max = std::max(local_max, _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1)));
+
+      // Remainder
+      for (; k < K; ++k) {
+        float val = static_cast<float>(input_ptr[k]);
+        local_max = std::max(local_max, std::abs(val));
+      }
+
+      // move to the next index
+      data_index_step(b, B, m, M);
+    }
+
+    // Atomic max update
+    float current = global_max_abs.load(std::memory_order_relaxed);
+    while (current < local_max && !global_max_abs.compare_exchange_weak(
+                                      current, local_max, std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+  });
+
+  const float amax = global_max_abs.load();
+  const float scale = std::max(amax / FP8_MAX, eps);
+  const float inv_scale = 1.0f / scale;
+
+  // Phase 2: Quantize
+  const __m512 vinv_scale = _mm512_set1_ps(inv_scale);
+  const __m512 vfp8_min = _mm512_set1_ps(FP8_MIN);
+  const __m512 vfp8_max = _mm512_set1_ps(FP8_MAX);
+
+  at::parallel_for(0, B * M, 0, [&](int64_t begin, int64_t end) {
+    int64_t b{0}, m{0};
+    data_index_init(begin, b, B, m, M);
+    for (int64_t idx = begin; idx < end; ++idx) {
+      const at::BFloat16* __restrict__ input_ptr = A + b * strideB_A + m * strideM_A;
+      at::Float8_e4m3fn* __restrict__ output_ptr = Aq + b * strideB_Aq + m * strideM_Aq;
+
+      int64_t k = 0;
+
+      for (; k <= K - kVecSize; k += kVecSize) {
+        __m512i bf16_data = _mm512_loadu_si512((__m512i*)(input_ptr + k));
+
+        __m512 f0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(bf16_data, 0));
+        __m512 f1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(bf16_data, 1));
+
+        // Scale and clamp
+        f0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(f0, vinv_scale), vfp8_min), vfp8_max);
+        f1 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(f1, vinv_scale), vfp8_min), vfp8_max);
+
+        __m128i o0 = cvtfp32_fp8e4m3(f0);
+        __m128i o1 = cvtfp32_fp8e4m3(f1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output_ptr + k), _mm256_set_m128i(o1, o0));
+      }
+
+      // Remainder
+      for (; k < K; ++k) {
+        float val = static_cast<float>(input_ptr[k]) * inv_scale;
+        val = std::clamp(val, FP8_MIN, FP8_MAX);
+        output_ptr[k] = static_cast<at::Float8_e4m3fn>(val);
+      }
+      // move to the next index
+      data_index_step(b, B, m, M);
+    }
+  });
+
+  As = scale;
+}
+
 #endif
 
 // transpose utils
