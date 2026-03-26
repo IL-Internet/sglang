@@ -550,6 +550,7 @@ class ServerArgs:
 
     # Hierarchical cache
     enable_hierarchical_cache: bool = False
+    hicache_host_memory_mode: str = "cache"
     hicache_ratio: float = 2.0
     hicache_size: int = 0
     hicache_write_policy: str = "write_through"
@@ -2807,6 +2808,12 @@ class ServerArgs:
             )
 
     def _handle_hicache(self):
+        if self.hicache_host_memory_mode not in ["cache", "buffer_only"]:
+            raise ValueError(
+                "hicache_host_memory_mode must be either 'cache' or 'buffer_only', "
+                f"got {self.hicache_host_memory_mode!r}"
+            )
+
         """Normalize hicache-related knobs into a valid runtime configuration.
 
         Resolution order:
@@ -5025,16 +5032,23 @@ class ServerArgs:
             help="Enable hierarchical cache",
         )
         parser.add_argument(
+            "--hicache-host-memory-mode",
+            type=str,
+            choices=["cache", "buffer_only"],
+            default=ServerArgs.hicache_host_memory_mode,
+            help="Choose whether host memory is a persistent HiCache tier or a transient staging buffer only.",
+        )
+        parser.add_argument(
             "--hicache-ratio",
             type=float,
             default=ServerArgs.hicache_ratio,
-            help="The ratio of the size of host KV cache memory pool to the size of device pool.",
+            help="The ratio of the size of host KV cache memory pool to the size of device pool. This is only used when --hicache-host-memory-mode=cache.",
         )
         parser.add_argument(
             "--hicache-size",
             type=int,
             default=ServerArgs.hicache_size,
-            help="The size of host KV cache memory pool in gigabytes, which will override the hicache_ratio if set.",
+            help="The size of host KV cache memory pool in gigabytes. In cache mode it overrides --hicache-ratio; in buffer_only mode it overrides the default staging buffer size.",
         )
         parser.add_argument(
             "--hicache-write-policy",

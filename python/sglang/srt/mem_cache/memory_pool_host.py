@@ -154,29 +154,44 @@ class HostKVCache(abc.ABC):
         pin_memory: bool,
         device: str,
         allocator_type: str = "default",
+        host_memory_mode: str = "cache",
+        buffer_pages: int = 0,
     ):
         self.device_pool = device_pool
         self.page_size = page_size
         self.layout = layout
         self.pin_memory = pin_memory
         self.device = device
+        self.host_memory_mode = host_memory_mode
         self.allocator = get_allocator_from_storage(allocator_type)
 
         self.dtype = device_pool.store_dtype
         self.size_per_token = self.get_size_per_token()
-        if host_size > 0:
-            self.size = int(host_size * 1e9 // self.size_per_token)
+        if self.host_memory_mode == "cache":
+            if host_size > 0:
+                self.size = int(host_size * 1e9 // self.size_per_token)
+            else:
+                self.size = int(device_pool.size * host_to_device_ratio)
         else:
-            self.size = int(device_pool.size * host_to_device_ratio)
-        # Align up the host memory pool size to the page size
-        self.page_num = self.size // self.page_size + 1
-        self.size = self.page_num * self.page_size
+            if buffer_pages > 0:
+                self.size = buffer_pages * self.page_size
+            elif host_size > 0:
+                self.size = int(host_size * 1e9 // self.size_per_token)
+            else:
+                raise ValueError(
+                    "buffer_pages or host_size must be > 0 when "
+                    "host_memory_mode=buffer_only"
+                )
         self.start_layer = device_pool.start_layer
         self.end_layer = device_pool.end_layer
+        # Align up the host memory pool size to the page size.
+        self.page_num = max(1, (self.size + self.page_size - 1) // self.page_size)
+        self.size = self.page_num * self.page_size
 
-        assert (
-            self.size > device_pool.size
-        ), "The host memory should be larger than the device memory with the current protocol"
+        if self.host_memory_mode == "cache":
+            assert (
+                self.size > device_pool.size
+            ), "The host memory should be larger than the device memory with the current protocol"
 
         # Verify there is enough available host memory.
         host_mem = psutil.virtual_memory()
@@ -293,6 +308,8 @@ class MHATokenToKVPoolHost(HostKVCache):
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        host_memory_mode: str = "cache",
+        buffer_pages: int = 0,
     ):
         super().__init__(
             device_pool,
@@ -303,6 +320,8 @@ class MHATokenToKVPoolHost(HostKVCache):
             pin_memory,
             device,
             allocator_type,
+            host_memory_mode=host_memory_mode,
+            buffer_pages=buffer_pages,
         )
         self.element_dim = self.device_pool.head_num * self.device_pool.head_dim
         self.can_use_jit = _is_cuda and can_use_hicache_jit_kernel(
@@ -754,6 +773,8 @@ class MLATokenToKVPoolHost(HostKVCache):
         device: str = "cpu",
         allocator_type: str = "default",
         override_kv_cache_dim: Optional[int] = None,
+        host_memory_mode: str = "cache",
+        buffer_pages: int = 0,
     ):
         self.override_kv_cache_dim = override_kv_cache_dim
         super().__init__(
@@ -765,6 +786,8 @@ class MLATokenToKVPoolHost(HostKVCache):
             pin_memory,
             device,
             allocator_type,
+            host_memory_mode=host_memory_mode,
+            buffer_pages=buffer_pages,
         )
         self.data_refs = [self.kv_buffer[i] for i in range(self.layer_num)]
         self.data_ptrs = torch.tensor(
@@ -1615,6 +1638,8 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         pin_memory: bool = True,
         device: str = "cpu",
         allocator_type: str = "default",
+        host_memory_mode: str = "cache",
+        buffer_pages: int = 0,
     ):
         # Initialize indexer metadata before HostKVCache.__init__ calls get_size_per_token.
         self.index_head_dim = device_pool.index_head_dim
@@ -1633,13 +1658,15 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
             pin_memory,
             device,
             allocator_type,
+            host_memory_mode=host_memory_mode,
+            buffer_pages=buffer_pages,
             override_kv_cache_dim=device_pool.kv_cache_dim,
         )
         self.indexer_page_stride_size = (
             self.indexer_size_per_token * self.page_size * self.indexer_dtype.itemsize
         )
         self.indexer_layout_dim = self.indexer_page_stride_size * self.layer_num
-        self.indexer_page_num = (self.size + self.page_size + 1) // self.page_size
+        self.indexer_page_num = self.page_num
         self._init_indexer_buffers()
         logger.info(
             f"NSATokenToKVPoolHost initialized with indexer page stride size: {self.indexer_page_stride_size}, page num: {self.indexer_page_num}"
