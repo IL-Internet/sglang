@@ -1631,41 +1631,29 @@ class ShmPointerMMData:
         self.shape = self.cpu_tensor.shape
         self.dtype = self.cpu_tensor.dtype
 
-        nbytes = self.cpu_tensor.numel() * self.cpu_tensor.element_size()
-
-        self.shm = shared_memory.SharedMemory(create=True, size=nbytes)
-
-        try:
-            shm_view = np.ndarray((nbytes,), dtype=np.uint8, buffer=self.shm.buf)
-
-            shm_view[:] = self.cpu_tensor.view(torch.uint8).numpy().flatten()
-        finally:
-            self.shm.close()
-
     def __getstate__(self):
-        if not hasattr(self, "shm") or self.shm is None:
-            tensor = getattr(self, "cpu_tensor", None)
-            if tensor is None:
-                tensor = getattr(self, "tensor", None)
-            if tensor is None:
-                raise RuntimeError(
-                    "ShmPointerMMData cannot recreate shared memory without tensor"
-                )
+        tensor = getattr(self, "cpu_tensor", None)
+        if tensor is None:
+            tensor = getattr(self, "tensor", None)
+        if tensor is None:
+            raise RuntimeError(
+                "ShmPointerMMData cannot recreate shared memory without tensor"
+            )
 
-            cpu_tensor = tensor.cpu().contiguous()
-            self.shape = cpu_tensor.shape
-            self.dtype = cpu_tensor.dtype
+        cpu_tensor = tensor.cpu().contiguous()
+        self.shape = cpu_tensor.shape
+        self.dtype = cpu_tensor.dtype
 
-            nbytes = cpu_tensor.numel() * cpu_tensor.element_size()
-            self.shm = shared_memory.SharedMemory(create=True, size=nbytes)
-            try:
-                shm_view = np.ndarray((nbytes,), dtype=np.uint8, buffer=self.shm.buf)
-                shm_view[:] = cpu_tensor.view(torch.uint8).numpy().flatten()
-            finally:
-                self.shm.close()
+        nbytes = cpu_tensor.numel() * cpu_tensor.element_size()
+        shm = shared_memory.SharedMemory(create=True, size=nbytes)
+        try:
+            shm_view = np.ndarray((nbytes,), dtype=np.uint8, buffer=shm.buf)
+            shm_view[:] = cpu_tensor.view(torch.uint8).numpy().flatten()
+        finally:
+            shm.close()
 
         return {
-            "shm_name": self.shm.name,
+            "shm_name": shm.name,
             "shape": self.shape,
             "dtype": self.dtype,
         }
