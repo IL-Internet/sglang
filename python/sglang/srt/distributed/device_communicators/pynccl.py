@@ -1,7 +1,6 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/pynccl.py
 
 import logging
-from contextlib import contextmanager
 from typing import Optional, Union
 
 # ===================== import region =====================
@@ -9,7 +8,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp
 
-from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
+from sglang.srt.compilation.piecewise_context_manager import is_in_piecewise_cuda_graph
+from sglang.srt.distributed.utils import StatelessProcessGroup
+from sglang.srt.utils.common import get_current_device_stream_fast
+
+from .base import AllReduceMode, BaseCommunicator
+from .pynccl_wrapper import (
     NCCLLibrary,
     buffer_type,
     cudaStream_t,
@@ -18,20 +22,18 @@ from sglang.srt.distributed.device_communicators.pynccl_wrapper import (
     ncclRedOpTypeEnum,
     ncclUniqueId,
 )
-from sglang.srt.distributed.utils import StatelessProcessGroup
-from sglang.srt.utils.common import get_current_device_stream_fast
 
 logger = logging.getLogger(__name__)
 
 
-class PyNcclCommunicator:
+class PyNcclCommunicator(BaseCommunicator):
+    name = "pynccl"
 
     def __init__(
         self,
         group: Union[ProcessGroup, StatelessProcessGroup],
         device: Union[int, str, torch.device],
         library_path: Optional[str] = None,
-        use_current_stream: bool = False,
     ):
         """
         Args:
@@ -55,29 +57,17 @@ class PyNcclCommunicator:
         else:
             self.rank = group.rank
             self.world_size = group.world_size
-
+        # by default it is disabled, e.g. in profiling models and prefill phase.
+        # to use it, use under `with obj.change_state(enable=True)`, usually
+        # when we are using CUDA graph.
+        super().__init__(world_size=self.world_size, disabled=True)
         self.group = group
 
         # if world_size == 1, no need to create communicator
-        if self.world_size == 1:
-            self.available = False
-            self.disabled = True
-            self.stream = None
-            return
-        try:
-            self.nccl = NCCLLibrary(library_path)
-        except Exception:
-            # disable because of missing NCCL library
-            # e.g. in a non-GPU environment
-            self.available = False
-            self.disabled = True
-            self.stream = None
-            return
+        assert self.world_size > 1
 
+        self.nccl = NCCLLibrary(library_path)
         self.available = True
-        self.disabled = False
-        self.use_current_stream = use_current_stream
-
         self.nccl_version = self.nccl.ncclGetRawVersion()
         if self.rank == 0:
             logger.info("sglang is using nccl==%s", self.nccl.ncclGetVersion())
@@ -109,99 +99,76 @@ class PyNcclCommunicator:
         # nccl communicator and stream will use this device
         # `torch.cuda.device` is a context manager that changes the
         # current cuda device to the specified one
-        with torch.cuda.device(device):
+        with torch.cuda.device(device), self.change_state(enable=True):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
             )
-            self.stream = torch.cuda.Stream()
+            warmup_stream = torch.cuda.Stream()
 
             # A small all_reduce for warmup.
-            data = torch.zeros(1, device=device)
-            self.all_reduce(data)
-            self.stream.synchronize()
+            with torch.cuda.stream(warmup_stream):
+                data = torch.zeros(1, device=device)
+                self.all_reduce(data)
+            warmup_stream.synchronize()
             del data
 
-        # by default it is disabled, e.g. in profiling models and prefill phase.
-        # to use it, use under `with obj.change_state(enable=True)`, usually
-        # when we are using CUDA graph.
-        self.disabled = True
+    def should_use_custom_op(self) -> bool:
+        return True
 
-    def _resolve_stream(self, stream: Optional[torch.cuda.Stream]):
-        """Return the stream to use for NCCL calls.
+    @property
+    def disabled(self) -> bool:
+        # TODO(dark): this is temporary work around
+        return self._disabled and not is_in_piecewise_cuda_graph()
 
-        Behavior mirrors the previous inline logic:
-        - if an explicit stream is provided, return it
-        - if stream is None and self.use_current_stream is True, return
-          torch.cuda.current_stream()
-        - otherwise return the communicator's default stream (self.stream)
-        """
-        if stream is not None:
-            return stream
-        if self.use_current_stream:
-            return get_current_device_stream_fast()
-        return self.stream
+    def _resolve_stream(self) -> torch.cuda.Stream:
+        """Return the current device stream used for NCCL calls."""
+        return get_current_device_stream_fast()
 
+    def graph_capture_context(self):
+        return self.change_state(enable=True)
+
+    def can_all_reduce(self, input_: torch.Tensor) -> Optional[AllReduceMode]:
+        # NOTE: inplace all-reduce is not compatible with piecewise CUDA graph
+        return AllReduceMode.BOTH
+
+    @BaseCommunicator.validate
     def all_reduce(
-        self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None
-    ):
-        if self.disabled:
-            return
+        self,
+        input_: torch.Tensor,
+        *,
+        inplace: Optional[bool] = None,
+    ) -> torch.Tensor:
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
         # otherwise it will cause "illegal memory access"
-        assert tensor.device == self.device, (
+        assert input_.device == self.device, (
             f"this nccl communicator is created to work on {self.device}, "
-            f"but the input tensor is on {tensor.device}"
+            f"but the input tensor is on {input_.device}"
         )
-        stream = self._resolve_stream(stream)
+        output = input_
+        if inplace == False:  # default to inplace
+            output = torch.empty_like(input_)
+
+        stream = self._resolve_stream()
         self.nccl.ncclAllReduce(
-            buffer_type(tensor.data_ptr()),
-            buffer_type(tensor.data_ptr()),
-            tensor.numel(),
-            ncclDataTypeEnum.from_torch(tensor.dtype),
-            ncclRedOpTypeEnum.from_torch(op),
+            buffer_type(input_.data_ptr()),
+            buffer_type(output.data_ptr()),
+            input_.numel(),
+            ncclDataTypeEnum.from_torch(input_.dtype),
+            ncclRedOpTypeEnum.from_torch(ReduceOp.SUM),
             self.comm,
             cudaStream_t(stream.cuda_stream),
         )
+        return output
 
-    def outplace_all_reduce(
-        self,
-        in_tensor: torch.Tensor,
-        out_tensor: Optional[torch.Tensor] = None,
-        op: ReduceOp = ReduceOp.SUM,
-        stream=None,
-    ) -> Optional[torch.Tensor]:
-        if self.disabled:
-            return None
-        assert in_tensor.device == self.device, (
-            f"this nccl communicator is created to work on {self.device}, "
-            f"but the input tensor is on {in_tensor.device}"
-        )
-
-        if out_tensor is None:
-            out_tensor = torch.empty_like(in_tensor)
-
-        stream = self._resolve_stream(stream)
-        self.nccl.ncclAllReduce(
-            buffer_type(in_tensor.data_ptr()),  # sendbuff
-            buffer_type(out_tensor.data_ptr()),  # recvbuff - DIFFERENT pointer
-            in_tensor.numel(),
-            ncclDataTypeEnum.from_torch(in_tensor.dtype),
-            ncclRedOpTypeEnum.from_torch(op),
-            self.comm,
-            cudaStream_t(stream.cuda_stream),
-        )
-        return out_tensor
-
-    def all_gather(
+    @BaseCommunicator.validate
+    def all_gather_impl(
         self,
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
-        stream=None,
         sizes: Optional[list[int]] = None,
-    ):
-        if self.disabled:
-            return
+        stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
         # otherwise it will cause "illegal memory access"
@@ -209,7 +176,8 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        stream = self._resolve_stream(stream)
+        if stream is None:
+            stream = self._resolve_stream()
 
         if sizes is not None:
             split_offset = 0
@@ -238,44 +206,38 @@ class PyNcclCommunicator:
                 cudaStream_t(stream.cuda_stream),
             )
 
+    def all_gather_into_tensor(
+        self,
+        input_: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if out is None:
+            out = self.allocate_all_gather(input_)
+        self.all_gather_impl(out, input_)
+        return out
+
     def cp_all_gather_into_tensor(
         self,
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
-        stream=None,
-        sizes: Optional[list[int]] = None,
-    ):
+        stream: torch.cuda.Stream,
+    ) -> None:
         """
         Currently, it is mainly used in context parallelism,
         primarily leveraging pynccl to implement non-blocking allgather communication.
         """
-        # nccl communicator created on a specific device
-        # will only work on tensors on the same device
-        # otherwise it will cause "illegal memory access"
-        assert input_tensor.device == self.device, (
-            f"this nccl communicator is created to work on {self.device}, "
-            f"but the input tensor is on {input_tensor.device}"
-        )
-        stream = self._resolve_stream(stream)
-        self.nccl.ncclAllGather(
-            buffer_type(input_tensor.data_ptr()),
-            buffer_type(output_tensor.data_ptr()),
-            input_tensor.numel(),
-            ncclDataTypeEnum.from_torch(input_tensor.dtype),
-            self.comm,
-            cudaStream_t(stream.cuda_stream),
-        )
+        with self.change_state(enable=True):
+            return self.all_gather_impl(output_tensor, input_tensor, stream=stream)
 
-    def reduce_scatter(
+    @BaseCommunicator.validate
+    def reduce_scatter_impl(
         self,
         output_tensor: torch.Tensor,
         input_tensor: torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
-        stream=None,
         sizes: Optional[list[int]] = None,
-    ):
-        if self.disabled:
-            return
+    ) -> None:
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
         # otherwise it will cause "illegal memory access"
@@ -283,7 +245,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        stream = self._resolve_stream(stream)
+        stream = self._resolve_stream()
 
         if sizes is not None:
             split_offset = 0
@@ -314,14 +276,24 @@ class PyNcclCommunicator:
                 cudaStream_t(stream.cuda_stream),
             )
 
-    def send(self, tensor: torch.Tensor, dst: int, stream=None):
-        if self.disabled:
-            return
+    def reduce_scatter_tensor(
+        self,
+        input_: torch.Tensor,
+        *,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if out is None:
+            out = self.allocate_reduce_scatter(input_)
+        self.reduce_scatter_impl(out, input_)
+        return out
+
+    @BaseCommunicator.validate
+    def send(self, tensor: torch.Tensor, dst: int):
         assert tensor.device == self.device, (
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream(stream)
+        stream = self._resolve_stream()
         self.nccl.ncclSend(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
@@ -331,14 +303,13 @@ class PyNcclCommunicator:
             cudaStream_t(stream.cuda_stream),
         )
 
-    def recv(self, tensor: torch.Tensor, src: int, stream=None):
-        if self.disabled:
-            return
+    @BaseCommunicator.validate
+    def recv(self, tensor: torch.Tensor, src: int):
         assert tensor.device == self.device, (
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream(stream)
+        stream = self._resolve_stream()
         self.nccl.ncclRecv(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
@@ -348,14 +319,13 @@ class PyNcclCommunicator:
             cudaStream_t(stream.cuda_stream),
         )
 
-    def broadcast(self, tensor: torch.Tensor, src: int, stream=None):
-        if self.disabled:
-            return
+    @BaseCommunicator.validate
+    def broadcast(self, tensor: torch.Tensor, src: int):
         assert tensor.device == self.device, (
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream(stream)
+        stream = self._resolve_stream()
 
         if src == self.rank:
             sendbuff = buffer_type(tensor.data_ptr())
@@ -385,27 +355,3 @@ class PyNcclCommunicator:
 
     def group_end(self):
         self.nccl.ncclGroupEnd()
-
-    @contextmanager
-    def change_state(
-        self, enable: Optional[bool] = None, stream: Optional[torch.cuda.Stream] = None
-    ):
-        """
-        A context manager to change the state of the communicator.
-        """
-        if enable is None:
-            # guess a default value when not specified
-            enable = self.available
-
-        if stream is None:
-            stream = self.stream
-
-        old_disable = self.disabled
-        old_stream = self.stream
-
-        self.stream = stream
-        self.disabled = not enable
-        yield
-
-        self.disabled = old_disable
-        self.stream = old_stream

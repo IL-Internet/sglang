@@ -3,7 +3,6 @@
 import ctypes
 import logging
 from contextlib import contextmanager
-from functools import partial
 from typing import Any, List, Optional, Union
 
 import torch
@@ -12,11 +11,6 @@ from torch.distributed import ProcessGroup
 
 import sglang.srt.distributed.device_communicators.custom_all_reduce_ops as ops
 from sglang.srt.compilation.piecewise_context_manager import is_in_piecewise_cuda_graph
-from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
-from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
-    can_use_custom_all_reduce_with_nvlink,
-    is_weak_contiguous,
-)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -26,6 +20,13 @@ from sglang.srt.utils import (
     log_info_on_rank0,
 )
 
+from .base import AllReduceMode, BaseCommunicator
+from .cuda_wrapper import CudaRTLibrary
+from .custom_all_reduce_utils import (
+    can_use_custom_all_reduce_with_nvlink,
+    is_weak_contiguous,
+)
+
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_musa = is_musa()
@@ -33,7 +34,9 @@ _is_musa = is_musa()
 logger = logging.getLogger(__name__)
 
 
-class CustomAllreduce:
+class CustomAllreduce(BaseCommunicator):
+    name = "custom_all_reduce"
+
     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8]
     _MAX_CAR_SIZE = 8192 * 1024
     if _is_hip:
@@ -61,16 +64,14 @@ class CustomAllreduce:
         are in the same node.
         """
         self._IS_CAPTURING = False
-        self.disabled = True  # This can be modified in-place by context manager in piecewise cuda graph runner
-        self.original_disabled = True  # To store the original state
+        self.use_amd_deterministic_impl = _use_amd_deterministic_impl()
 
         if not ops.IS_CUSTOM_AR_AVAILABLE:
-            # disable because of missing custom allreduce library
-            # e.g. in a non-cuda environment
-            return
+            raise RuntimeError("custom all-reduce library is not available")
 
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
+        assert world_size > 1
 
         if isinstance(device, int):
             device = torch.device(f"cuda:{device}")
@@ -86,13 +87,14 @@ class CustomAllreduce:
             cls_name="CustomAllreduce",
         )
         if full_nvlink is None:
-            return  # fail to get nvlink status
+            raise RuntimeError("failed to determine NVLink connectivity")
 
         self.group = group
         self.max_size = max_size
         self.rank = rank
         self.world_size = world_size
         self.full_nvlink = full_nvlink
+        super().__init__(world_size=world_size)
 
         if not _is_hip:
             # Buffers memory are owned by this Python class and passed to C++.
@@ -134,8 +136,6 @@ class CustomAllreduce:
             )
             self.register_buffer(self.buffer)
 
-        self.disabled = False
-        self.original_disabled = False  # Ensure original_disabled == disabled
         self.tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
 
     @staticmethod
@@ -187,6 +187,12 @@ class CustomAllreduce:
             self._IS_CAPTURING = False
             if not self.disabled:
                 self.register_graph_buffers()
+
+    def should_use_custom_op(self) -> bool:
+        return True
+
+    def graph_capture_context(self):
+        return self.capture()
 
     def _get_ipc_meta(self, inp: torch.Tensor):
         # _share_cuda_() doesn't accept meta buffer not allocated from
@@ -252,128 +258,91 @@ class CustomAllreduce:
             offsets = [d[1] for d in all_data]  # type: ignore
             ops.register_graph_buffers(self._ptr, handles, offsets)
 
-    def should_custom_ar(self, inp: torch.Tensor):
+    def can_all_reduce(self, input_: torch.Tensor) -> Optional[AllReduceMode]:
         if self.disabled:
-            return False
-        inp_size = inp.numel() * inp.element_size()
+            return None
+        inp_size = input_.numel() * input_.element_size()
         # custom allreduce requires input byte size to be multiples of 16
         if inp_size % 16 != 0:
-            return False
-        if not is_weak_contiguous(inp):
-            return False
+            return None
+        if not is_weak_contiguous(input_):
+            return None
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
         # little performance improvement over NCCL.
         if not _is_hip:
             if self.world_size == 2 or self.full_nvlink:
-                return inp_size <= self.max_size
-            return False
+                return AllReduceMode.OUTPLACE if inp_size <= self.max_size else None
+            return None
 
         if _is_hip:
+            if self.use_amd_deterministic_impl:
+                return AllReduceMode.OUTPLACE
             if self.full_nvlink:
-                return inp_size <= self.max_size
-            return False
+                return AllReduceMode.OUTPLACE if inp_size <= self.max_size else None
+            return None
 
-        return False
+        return None
 
-    # all reduce, assuming inp tensor is IPC registered with register_buffer,
-    # or, in the context of cuda graphs, register_graph_buffers
-    def all_reduce_reg(self, inp: torch.Tensor, out: torch.Tensor = None):
-        if out is None:
-            out = torch.empty_like(inp)
-        ops.all_reduce_reg(self._ptr, inp, out)
+    def _all_reduce_impl(self, inp: torch.Tensor, registered: bool):
+        out = torch.empty_like(inp)
+        if not _is_hip:  # CUDA-like
+            if registered:
+                ops.all_reduce(self._ptr, inp, out, 0, 0)
+            else:
+                ops.all_reduce(
+                    self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
+                )
+        elif self.use_amd_deterministic_impl:
+            inp_size = inp.numel() * inp.element_size()
+            if inp_size < self.max_size:
+                reg_buffer = self.buffer.view(inp.dtype)[: inp.numel()]
+                ops.deterministic_all_reduce_unreg(self._ptr, inp, reg_buffer, out)
+            else:
+                self.register_buffer(inp)
+                ops.deterministic_all_reduce_reg(self._ptr, inp, out)
+        else:  # normal AMD ROCm path
+            if registered:
+                ops.all_reduce_reg(self._ptr, inp, out)
+            else:
+                ops.all_reduce_unreg(self._ptr, inp, self.buffer, out)
         return out
 
-    # all reduce, assuming inp tensor is NOT IPC registered
-    def all_reduce_unreg(self, inp: torch.Tensor, out: torch.Tensor = None):
-        if out is None:
-            out = torch.empty_like(inp)
-        ops.all_reduce_unreg(self._ptr, inp, self.buffer, out)
-        return out
-
+    @BaseCommunicator.validate
     def all_reduce(
         self,
-        inp: torch.Tensor,
+        input_: torch.Tensor,
         *,
-        out: torch.Tensor = None,
-        registered: bool = False,
-    ):
-        """Performs an out-of-place all reduce.
-
-        If registered is True, this assumes inp's pointer is already
-        IPC-registered. Otherwise, inp is first copied into a pre-registered
-        buffer.
-        """
-        if out is None:
-            out = torch.empty_like(inp)
-        if registered:
-            ops.all_reduce(self._ptr, inp, out, 0, 0)
-        else:
-            ops.all_reduce(
-                self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
-            )
-        return out
-
-    def deterministic_all_reduce(
-        self,
-        inp: torch.Tensor,
-        *,
-        out: torch.Tensor = None,
-        registered: bool = False,
-    ):
-        """Deterministic all-reduce using 1-stage kernel with fixed ordering (AMD only)."""
-        if out is None:
-            out = torch.empty_like(inp)
-        if registered:
-            ops.deterministic_all_reduce_reg(self._ptr, inp, out)
-        else:
-            reg_buffer = self.buffer.view(inp.dtype)[: inp.numel()]
-            ops.deterministic_all_reduce_unreg(self._ptr, inp, reg_buffer, out)
-        return out
-
-    def custom_all_reduce(self, input: torch.Tensor) -> Optional[torch.Tensor]:
-        """The main allreduce API that provides support for cuda graph."""
-        # When custom allreduce is disabled, this will be None.
-        if self.disabled or not self.should_custom_ar(input):
-            return None
+        inplace: Optional[bool] = None,
+    ) -> torch.Tensor:
+        """The main all-reduce API with CUDA-graph-aware behavior."""
+        self.assert_outplace("all_reduce", inplace)
+        if self.can_all_reduce(input_) is None:
+            raise ValueError("custom_all_reduce cannot handle this input")
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                if _is_hip:
-                    if self.tms_cudagraph:
-                        return self.all_reduce_unreg(input)
-                    return self.all_reduce_reg(input)
-                else:
-                    return self.all_reduce(input, registered=not self.tms_cudagraph)
+                return self._all_reduce_impl(input_, registered=not self.tms_cudagraph)
             else:
                 # Could be warmup OR piecewise cuda graph split op execution.
                 # In piecewise cuda graph, split ops run eagerly outside the graph
                 # but _IS_CAPTURING is still True. We need to do real all-reduce.
                 if is_in_piecewise_cuda_graph():
                     # Split op execution - do real all-reduce
-                    if _is_hip:
-                        return self.all_reduce_unreg(input)
-                    else:
-                        return self.all_reduce(input, registered=False)
+                    return self._all_reduce_impl(input_, registered=False)
                 else:
                     # True warmup - mimic the allocation pattern since custom
                     # allreduce is out-of-place.
-                    return torch.zeros_like(input)
+                    return torch.zeros_like(input_)
         else:
-            if _is_hip:
-                # note: outside of cuda graph context,
-                # custom allreduce incurs a cost of cudaMemcpy, which should
-                # be small(<=1% of overall latency) compared to the performance
-                # gains of using custom kernels
-                return self.all_reduce_unreg(input)
-            else:
-                return self.all_reduce(input, registered=False)
+            return self._all_reduce_impl(input_, registered=False)
 
     def close(self):
-        if not self.disabled and self._ptr:
+        if not getattr(self, "_disabled", True) and getattr(self, "_ptr", 0):
             ops.dispose(self._ptr)
             if _is_cuda:
                 self.free_shared_buffer(self.meta_ptrs)
                 self.free_shared_buffer(self.buffer_ptrs)
             self._ptr = 0
+            self._disabled = True
 
     def __del__(self):
         self.close()
@@ -382,7 +351,7 @@ class CustomAllreduce:
 def dispatch_custom_allreduce():
     """Return the CustomAllreduce class to use (aiter on ROCm if enabled).
 
-    On AMD with 1-stage AR enabled, use sglang's CustomAllreduce (has deterministic_all_reduce method).
+    On AMD with 1-stage AR enabled, use sglang's CustomAllreduce.
     Otherwise use AiterCustomAllreduce if available.
 
     Set SGLANG_USE_JIT_ALL_REDUCE=1 to use the JIT-compiled v2 implementation.
@@ -414,35 +383,31 @@ def dispatch_custom_allreduce():
     else:
         logger.debug("[AR] All-reduce: default")
 
-    # Check if 1-stage AR should be used
-    if envs.SGLANG_USE_1STAGE_ALLREDUCE.is_set():
-        use_1stage = envs.SGLANG_USE_1STAGE_ALLREDUCE.get()
-    else:
-        use_1stage = envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
-
     # On AMD with 1-stage AR, use sglang's CustomAllreduce
     # (AiterCustomAllreduce doesn't have deterministic_all_reduce method)
-    if use_1stage:
+    if _use_amd_deterministic_impl():
         return CustomAllreduce
 
     if get_bool_env_var("SGLANG_USE_AITER_AR", default="true"):
         try:
-            from aiter.dist.device_communicators.custom_all_reduce import (
-                CustomAllreduce as AiterCustomAllreduce,
-            )
+            from .custom_all_reduce_aiter import AiterCustomAllReduce
 
             logger.info("[AR] Using AiterCustomAllreduce (AMD default)")
-            tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
-            return partial(
-                AiterCustomAllreduce,
-                enable_register_for_capturing=not tms_cudagraph,
-            )
+            return AiterCustomAllReduce
         except ImportError as e:
             logger.warning(
                 "[AR] Aiter custom all-reduce not available; "
                 "falling back to sglang CustomAllreduce. Details: %s",
                 e,
             )
-            return CustomAllreduce
 
     return CustomAllreduce
+
+
+def _use_amd_deterministic_impl() -> bool:
+    if not _is_hip:  # CUDA is always deterministic
+        return False
+    if envs.SGLANG_USE_1STAGE_ALLREDUCE.is_set():
+        return envs.SGLANG_USE_1STAGE_ALLREDUCE.get()
+    else:
+        return envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
