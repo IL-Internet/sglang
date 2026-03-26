@@ -1571,13 +1571,20 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
                         i
                     ]
 
-            if getattr(recv_obj, "output_hidden_states", None):
+            if (
+                getattr(recv_obj, "output_hidden_states", None)
+                and recv_obj.output_hidden_states[i] is not None
+            ):
                 meta_info["hidden_states"] = recv_obj.output_hidden_states[i]
-            if getattr(recv_obj, "routed_experts", None):
+            if (
+                getattr(recv_obj, "routed_experts", None)
+                and recv_obj.routed_experts[i] is not None
+            ):
                 meta_info["routed_experts"] = recv_obj.routed_experts[i]
             if getattr(recv_obj, "customized_info", None):
                 for k, v in recv_obj.customized_info.items():
-                    meta_info[k] = v[i]
+                    if v[i] is not None:
+                        meta_info[k] = v[i]
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
 
