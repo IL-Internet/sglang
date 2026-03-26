@@ -891,6 +891,9 @@ class Qwen3_5ForCausalLM(nn.Module):
         self.hidden_size = config.hidden_size
         self.pp_group = get_pp_group()
 
+        # For DFlash / EAGLE3 hidden-state capture
+        self.layers_to_capture = []
+
         alt_stream = torch.cuda.Stream() if _is_cuda else None
 
         # Embedding layer
@@ -969,7 +972,12 @@ class Qwen3_5ForCausalLM(nn.Module):
             residual = pp_proxy_tensors["residual"]
 
         # Pass through decoder layers
+        aux_hidden_states = []
         for layer_idx in range(self.start_layer, self.end_layer):
+            if hasattr(self, 'layers_to_capture') and layer_idx in self.layers_to_capture:
+                aux_hidden_states.append(
+                    hidden_states + residual if residual is not None else hidden_states
+                )
             layer = self.layers[layer_idx]
             with get_global_expert_distribution_recorder().with_current_layer(
                 layer_idx
@@ -1008,7 +1016,10 @@ class Qwen3_5ForCausalLM(nn.Module):
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
 
-        return hidden_states
+        if len(aux_hidden_states) == 0:
+            return hidden_states
+
+        return hidden_states, aux_hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
@@ -1319,6 +1330,15 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         head = self.lm_head.weight if self.pp_group.is_last_rank else None
         return embed, head
 
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
+        """DFlash aux hidden capture. SGLang captures before each layer (input =
+        output of prev layer). To get output of layer i, capture before layer i+1."""
+        if layer_ids is None:
+            raise ValueError(
+                "DFLASH requires explicit layer_ids for aux hidden capture."
+            )
+        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+
     def set_embed_and_head(self, embed, head):
         if self.pp_group.is_first_rank and embed is not None:
             del self.model.embed_tokens.weight
@@ -1419,6 +1439,15 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
         head = self.lm_head.weight if self.pp_group.is_last_rank else None
         return embed, head
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]):
+        """DFlash aux hidden capture. SGLang captures before each layer (input =
+        output of prev layer). To get output of layer i, capture before layer i+1."""
+        if layer_ids is None:
+            raise ValueError(
+                "DFLASH requires explicit layer_ids for aux hidden capture."
+            )
+        self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
     def set_embed_and_head(self, embed, head):
         if self.pp_group.is_first_rank and embed is not None:
