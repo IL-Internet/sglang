@@ -767,6 +767,11 @@ class ServerArgs:
         self._handle_npu_backends()
         self._handle_xpu_backends()
 
+        # Allow OOT platform plugins to apply server args defaults.
+        from sglang.srt.platforms import current_platform
+
+        current_platform.apply_server_args_defaults(self)
+
         # Handle piecewise CUDA graph.
         self._handle_piecewise_cuda_graph()
 
@@ -1077,6 +1082,11 @@ class ServerArgs:
             self.disable_piecewise_cuda_graph = True
         # 6. Non-CUDA hardware (AMD, NPU, CPU, MPS, MUSA, XPU, etc.)
         if is_hip() or is_npu() or is_cpu() or is_mps() or is_musa() or is_xpu():
+            self.disable_piecewise_cuda_graph = True
+        # 6b. OOT platforms that don't support CUDA graph
+        from sglang.srt.platforms import current_platform
+
+        if current_platform.is_out_of_tree() and not current_platform.support_cuda_graph():
             self.disable_piecewise_cuda_graph = True
         # 7. MoE A2A backend
         if self.moe_a2a_backend != "none":
@@ -2188,6 +2198,12 @@ class ServerArgs:
             2.2 We will use Flashinfer backend on blackwell.
             2.3 Otherwise, we will use triton backend.
         """
+        # OOT platforms provide their own default attention backend.
+        from sglang.srt.platforms import current_platform
+
+        if current_platform.is_out_of_tree():
+            return current_platform.get_default_attention_backend()
+
         if not use_mla_backend:
             # MHA architecture
             if is_hopper_with_cuda_12_3() and is_no_spec_infer_or_topk_one(self):
