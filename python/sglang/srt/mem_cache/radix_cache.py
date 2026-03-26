@@ -399,8 +399,8 @@ class RadixCache(BasePrefixCache):
         Returns:
             MatchResult: ``device_indices`` is a 1-D ``torch.int64`` tensor of
             the concatenated KV cache indices corresponding to the longest
-            cached prefix (may be length 0). ``last_device_node`` and
-            ``last_host_node`` (currently the same) are the tree node objects
+            cached prefix (may be length 0).
+            ``last_device_node`` and ``last_host_node`` (currently the same) are the tree node objects
             representing the terminal node of the matched prefix. This method
             may mutate internal structure by splitting an existing node if the
             match ends inside a stored segment.
@@ -495,10 +495,9 @@ class RadixCache(BasePrefixCache):
             result = self.insert(
                 InsertParams(key=radix_key, value=values, priority=priority)
             )
-            new_prefix_len = result.prefix_len
             # Free the duplicates that were already in the tree
             self.token_to_kv_pool_allocator.free(
-                kv_indices[req.cache_protected_len : new_prefix_len]
+                kv_indices[req.cache_protected_len : result.prefix_len]
             )
         else:
             self.token_to_kv_pool_allocator.free(
@@ -509,17 +508,23 @@ class RadixCache(BasePrefixCache):
         self.token_to_kv_pool_allocator.free(kv_indices[len(keys) :])
 
         # Remove req slot release the cache lock
-        self.dec_lock_ref(req.last_node)
+        if req.last_node is not None:
+            self.dec_lock_ref(req.last_node)
 
     def cache_unfinished_req(self, req: Req, chunked=False):
         """Cache request when it is unfinished."""
         if self.disable:
             return
 
-        token_ids = req.fill_ids
-        kv_indices = self.req_to_token_pool.req_to_token[
-            req.req_pool_idx, : len(token_ids)
+        # Only committed KV can be inserted into the radix tree. In the
+        # decode/prebuilt path, fill_ids can be ahead of kv_committed_len while
+        # the trailing req_to_token slots still point at the reserved dummy
+        # region.
+        token_ids = req.fill_ids[: req.kv_committed_len]
+        kv_indices_orig = self.req_to_token_pool.req_to_token[
+            req.req_pool_idx, : len(req.fill_ids)
         ]
+        kv_indices = kv_indices_orig[: req.kv_committed_len]
 
         # Maybe convert to bigram keys for EAGLE
         keys = convert_to_bigram_key(token_ids) if self.is_eagle else token_ids
@@ -567,9 +572,9 @@ class RadixCache(BasePrefixCache):
         # `req.prefix_indices` will be used in `PrefillAdder::add_chunked_req` later
         # - page_size != 1: there is a partial page at the end, keep the full kv_indices
         # - eagle case: bigram keys will only cache len - 1 kv indices
-        if len(new_indices) < len(kv_indices):
+        if len(new_indices) < len(kv_indices_orig):
             req.prefix_indices = torch.cat(
-                [new_indices, kv_indices[len(new_indices) :]]
+                [new_indices, kv_indices_orig[len(new_indices) :]]
             )
         else:
             req.prefix_indices = new_indices
