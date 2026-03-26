@@ -38,6 +38,7 @@ class AttentionBackendEnum(enum.Enum):
     AITER_SAGE = enum.auto()
     SLA_ATTN = enum.auto()
     SAGE_SLA_ATTN = enum.auto()
+    FIA = enum.auto()
     NO_ATTENTION = enum.auto()
 
     def __str__(self):
@@ -409,6 +410,11 @@ class Platform:
     def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
         """Apply platform-specific optimizations to VAE after loading."""
         return vae
+
+    @classmethod
+    def default_ring_attention_backend(cls) -> str:
+        """Specify default attention backend for ring_degree > 1."""
+        return "fa"
 
     def get_attn_backend(self, *args, **kwargs) -> AttentionImpl:
         attention_cls_str = self.get_attn_backend_cls_str(*args, **kwargs)

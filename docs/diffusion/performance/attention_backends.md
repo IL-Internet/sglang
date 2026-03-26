@@ -14,7 +14,7 @@ When using the diffusers backend, `--attention-backend` is passed through to dif
 - **CUDA**: prefers FlashAttention (FA3/FA4) when supported; otherwise falls back to PyTorch SDPA.
 - **ROCm**: uses FlashAttention when available; otherwise falls back to PyTorch SDPA.
 - **MPS**: always uses PyTorch SDPA.
-- **NPU**: always uses PyTorch SDPA.
+- **NPU**: for ring attention uses FIA otherwise uses PyTorch SDPA.
 
 ## Backend options
 
@@ -32,6 +32,7 @@ For SGLang-native pipelines, the CLI accepts the lowercase names of `AttentionBa
 | `aiter` | `AITER` | Requires `aiter`. |
 | `aiter_sage` | `AITER_SAGE` | Requires `aiter`. |
 | `sparse_video_gen_2_attn` | `SPARSE_VIDEO_GEN_2_ATTN` | Requires `svg`. See installation instructions at https://github.com/svg-project/Sparse-VideoGen. |
+| `fia` | `FIA` | NPU specific attention backend |
 
 ## Selection priority
 
@@ -97,6 +98,7 @@ Some backends require additional configuration. You can pass these parameters vi
 | `aiter` | ❌ | ✅ | ❌ | ❌ | Requires `aiter`. |
 | `aiter_sage` | ❌ | ✅ | ❌ | ❌ | Requires `aiter`. |
 | `sparse_video_gen_2_attn` | ✅ | ❌ | ❌ | ❌ | CUDA-only. Requires `svg`. |
+| `fia` | ❌ | ❌ | ❌ | ✅ | NPU-only. |
 
 ## Usage
 

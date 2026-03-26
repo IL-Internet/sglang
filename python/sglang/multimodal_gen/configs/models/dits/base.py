@@ -35,6 +35,7 @@ class DiTArchConfig(ArchConfig):
             AttentionBackendEnum.SPARSE_VIDEO_GEN_2_ATTN,
             AttentionBackendEnum.VMOBA_ATTN,
             AttentionBackendEnum.SAGE_ATTN_3,
+            AttentionBackendEnum.FIA,
         }
     )
 
