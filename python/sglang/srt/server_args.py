@@ -370,6 +370,8 @@ class ServerArgs:
     pp_max_micro_batch_size: Optional[int] = None
     pp_async_batch_depth: int = 0
     stream_interval: int = 1
+    stream_output: bool = False
+    enable_force_include_usage: bool = False
     incremental_streaming_output: bool = False
     enable_streaming_session: bool = False
     random_seed: Optional[int] = None
@@ -4054,6 +4056,12 @@ class ServerArgs:
             "--incremental-streaming-output",
             action="store_true",
             help="Whether to output as a sequence of disjoint segments.",
+        )
+        parser.add_argument(
+            "--enable-force-include-usage",
+            action="store_true",
+            help="If set to True, include usage on every request "
+            "(even when stream_options is not specified)",
         )
         parser.add_argument(
             "--stream-output",
