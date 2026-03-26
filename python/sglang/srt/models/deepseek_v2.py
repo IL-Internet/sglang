@@ -356,10 +356,30 @@ class DeepseekV2MoE(nn.Module):
         self.moe_ep_size = get_moe_expert_parallel_world_size()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_shared_experts = config.n_shared_experts
-        self.num_fused_shared_experts = (
-            0
-            if get_global_server_args().disable_shared_experts_fusion
-            else config.n_shared_experts
+
+        n_shared_experts = (
+            0 if config.n_shared_experts is None else int(config.n_shared_experts)
+        )
+        will_enable_deepep_waterfill = (
+            get_global_server_args().enable_deepep_waterfill
+            and get_moe_a2a_backend().is_deepep()
+            and n_shared_experts > 0
+        )
+        if will_enable_deepep_waterfill and n_shared_experts != 1:
+            raise ValueError(
+                "DeepEP Waterfill currently supports exactly 1 shared expert "
+                f"(got n_shared_experts={n_shared_experts})."
+            )
+        if will_enable_deepep_waterfill:
+            self.num_fused_shared_experts = n_shared_experts
+        else:
+            self.num_fused_shared_experts = (
+                0
+                if get_global_server_args().disable_shared_experts_fusion
+                else n_shared_experts
+            )
+        num_fused_shared_experts_in_moe_impl = (
+            0 if will_enable_deepep_waterfill else self.num_fused_shared_experts
         )
         self.config = config
         self.layer_id = layer_id
@@ -387,18 +407,28 @@ class DeepseekV2MoE(nn.Module):
 
         # scaling factor for fused shared experts on AMD-platform.
         fused_shared_experts_scaling_factor = None
-        if self.moe_ep_size > 1 and self.num_fused_shared_experts > 0:
+        if self.moe_ep_size > 1 and num_fused_shared_experts_in_moe_impl > 0:
             # if enable_ep_moe tp_szie == ep_size, every gpu get shared experts gemm output
             # so we scale with 1 / self.moe_ep_size in ep mode which will make it equalation as in tp mode
             # with fused_shared_experts
             fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
+        if will_enable_deepep_waterfill:
+            num_experts_for_moe = config.n_routed_experts + self.moe_ep_size
+            top_k_for_moe = config.num_experts_per_tok + 1
+        else:
+            num_experts_for_moe = (
+                config.n_routed_experts + num_fused_shared_experts_in_moe_impl
+            )
+            top_k_for_moe = (
+                config.num_experts_per_tok + num_fused_shared_experts_in_moe_impl
+            )
+
         self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.n_routed_experts
-            + self.num_fused_shared_experts
+            num_experts=num_experts_for_moe
             + get_global_server_args().ep_num_redundant_experts,
-            num_fused_shared_experts=self.num_fused_shared_experts,
-            top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
+            num_fused_shared_experts=num_fused_shared_experts_in_moe_impl,
+            top_k=top_k_for_moe,
             hidden_size=config.hidden_size,
             intermediate_size=config.moe_intermediate_size,
             layer_id=self.layer_id,
@@ -411,12 +441,12 @@ class DeepseekV2MoE(nn.Module):
         )
 
         self.topk = TopK(
-            top_k=config.num_experts_per_tok + self.num_fused_shared_experts,
+            top_k=config.num_experts_per_tok + num_fused_shared_experts_in_moe_impl,
             layer_id=self.layer_id,
             renormalize=config.norm_topk_prob,
             use_grouped_topk=True,
             num_expert_group=config.n_group,
-            num_fused_shared_experts=self.num_fused_shared_experts,
+            num_fused_shared_experts=num_fused_shared_experts_in_moe_impl,
             topk_group=config.topk_group,
             correction_bias=self.gate.e_score_correction_bias,
             quant_config=quant_config,
@@ -436,7 +466,13 @@ class DeepseekV2MoE(nn.Module):
         self.shared_experts_is_int8 = False
         self.shared_experts_is_fp8 = False
         self.shared_experts_weight_block_size = None
-        if config.n_shared_experts is not None and self.num_fused_shared_experts == 0:
+        # Shared experts: skip when fused into MoE or waterfill-dispatched.
+        if (
+            config.n_shared_experts is not None
+            and config.n_shared_experts > 0
+            and num_fused_shared_experts_in_moe_impl == 0
+            and not will_enable_deepep_waterfill
+        ):
             intermediate_size = config.moe_intermediate_size * config.n_shared_experts
             # disable tp for shared experts when enable deepep moe, or with fp4 allgather
             self.shared_experts = DeepseekV2MLP(
@@ -524,7 +560,27 @@ class DeepseekV2MoE(nn.Module):
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
 
+        self._enable_deepep_waterfill = will_enable_deepep_waterfill
+        self.deepep_waterfill_balancer = None
+        if self._enable_deepep_waterfill:
+            from sglang.srt.distributed import get_moe_expert_parallel_rank
+            from sglang.srt.layers.moe.deepep_waterfill import DeepEPWaterfillBalancer
+
+            self.deepep_waterfill_balancer = DeepEPWaterfillBalancer(
+                num_routed_experts=self.num_experts,
+                world_size=self.moe_ep_size,
+                rank=get_moe_expert_parallel_rank(),
+                layer_id=self.layer_id,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
+            self.deepep_waterfill_balancer.update_static_weights()
+
     def get_moe_weights(self):
+        num_local = (
+            self.deepep_waterfill_balancer.old_experts_per_rank
+            if self._enable_deepep_waterfill and self.deepep_waterfill_balancer
+            else self.experts.num_local_experts
+        )
         return [
             x.data
             for name, x in self.experts.named_parameters()
@@ -754,6 +810,9 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        if self._enable_deepep_waterfill:
+            self.deepep_waterfill_balancer.update_static_weights()
+
         shared_output = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
@@ -766,7 +825,8 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states, forward_batch=forward_batch)
-            if not sbo_enabled_flag:
+
+            if not sbo_enabled_flag and not self._enable_deepep_waterfill:
                 if self.alt_stream is not None:
                     self.alt_stream.wait_stream(torch.cuda.current_stream())
                     with torch.cuda.stream(self.alt_stream):
@@ -775,6 +835,7 @@ class DeepseekV2MoE(nn.Module):
                         shared_event = self.alt_stream.record_event()
                 else:
                     shared_output = self._forward_shared_experts(hidden_states)
+
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
@@ -783,8 +844,15 @@ class DeepseekV2MoE(nn.Module):
                     layer_id=self.layer_id,
                 ),
             )
+
+            if self._enable_deepep_waterfill:
+                topk_output = self.deepep_waterfill_balancer.expand_topk(
+                    topk_output, hidden_states.shape[0]
+                )
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
+            if self._enable_deepep_waterfill:
+                topk_output = self.deepep_waterfill_balancer.expand_topk(topk_output, 0)
 
         if sbo_overlap_dispatch_flag:
             shared_output = None
@@ -942,6 +1010,7 @@ class DeepseekV2MoE(nn.Module):
         if (
             hidden_states.shape[0] > 0
             and not sbo_enabled_flag
+            and not self._enable_deepep_waterfill
             and self.alt_stream is not None
         ):
             torch.cuda.current_stream().wait_event(shared_event)
@@ -2135,9 +2204,11 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         if get_global_server_args().disable_shared_experts_fusion:
             return
 
-        # Only Deepseek V3/R1 can use shared experts fusion optimization now.
+        # Waterfill handles shared expert fusion via dispatch; skip disable checks.
         disable_reason = None
-        if (
+        if get_global_server_args().enable_deepep_waterfill:
+            disable_reason = None
+        elif (
             self.config.architectures[0] != architecture
             or self.config.n_routed_experts != 256
             or self.config.n_shared_experts != 1
@@ -2154,9 +2225,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             not _is_hip or torch.cuda.get_device_capability("cuda") < (9, 4)
         ):
             disable_reason = "Only Deepseek V3/R1 on AMD-platform with capability >= gfx942(MI30x) can use shared experts fusion optimization under expert parallelism."
-        elif disable_reason is None and (
-            get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_mori()
-        ):
+        elif get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_mori():
             disable_reason = "Deepseek V3/R1 cannot use shared experts fusion optimization under deepep expert parallelism."
         elif self.quant_config and self.quant_config.get_name() == "w4afp8":
             disable_reason = "Deepseek V3/R1 W4AFP8 model uses different quant method for routed experts and shared experts."

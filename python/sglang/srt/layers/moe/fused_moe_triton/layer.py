@@ -560,13 +560,21 @@ class FusedMoE(torch.nn.Module):
         num_local_routed_experts = (
             self.num_local_experts - self.num_fused_shared_experts
         )
+
+        # Waterfill expands num_experts by ep_size (one shared slot per rank).
+        # Use pre-expansion counts so checkpoint IDs map correctly.
+        is_waterfill = get_global_server_args().enable_deepep_waterfill
+        if is_waterfill:
+            num_global_routed_experts -= self.moe_ep_size
+            num_local_routed_experts = num_global_routed_experts // self.moe_ep_size
+
         start_idx = self.moe_ep_rank * num_local_routed_experts
         end_idx = (self.moe_ep_rank + 1) * num_local_routed_experts
         if start_idx <= expert_id < end_idx:
             return expert_id - start_idx
         elif (
-            self.num_fused_shared_experts > 0 and expert_id >= num_global_routed_experts
-        ):
+            self.num_fused_shared_experts > 0 or is_waterfill
+        ) and expert_id >= num_global_routed_experts:
             return expert_id - num_global_routed_experts + num_local_routed_experts
         else:
             return -1
@@ -612,8 +620,15 @@ class FusedMoE(torch.nn.Module):
             )
             return
 
-        if expert_id >= self.num_experts - self.num_fused_shared_experts:
-            # This is a shared expert.
+        # Waterfill: detect shared expert via original expert count, not expanded.
+        _is_waterfill = get_global_server_args().enable_deepep_waterfill
+        num_global_routed_experts = self.num_experts - self.num_fused_shared_experts
+        if _is_waterfill:
+            shared_expert_threshold = num_global_routed_experts - self.moe_ep_size
+        else:
+            shared_expert_threshold = num_global_routed_experts
+
+        if expert_id >= shared_expert_threshold:
             physical_expert_ids = [expert_id]
         else:
             require_global_experts = getattr(

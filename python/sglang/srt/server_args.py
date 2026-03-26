@@ -538,6 +538,7 @@ class ServerArgs:
     elastic_ep_backend: Literal[None, "mooncake", "nixl"] = None
     enable_elastic_expert_backup: bool = False
     mooncake_ib_device: Optional[str] = None
+    enable_deepep_waterfill: bool = False
 
     # Mamba cache
     max_mamba_cache_size: Optional[int] = None
@@ -2693,6 +2694,22 @@ class ServerArgs:
             self.ep_size = self.tp_size
             logger.warning(
                 f"DeepEP MoE is enabled. The expert parallel size is adjusted to be the same as the tensor parallel size[{self.tp_size}]."
+            )
+            if self.enable_deepep_waterfill:
+                if self.disable_shared_experts_fusion:
+                    logger.warning(
+                        "disable_shared_experts_fusion is overridden to False because DeepEP Waterfill requires shared expert fusion."
+                    )
+                    self.disable_shared_experts_fusion = False
+                logger.info(
+                    "DeepEP Waterfill is enabled. Shared expert will be dispatched through DeepEP for load balancing."
+                )
+
+        # Validate enable_deepep_waterfill requires deepep backend
+        if self.enable_deepep_waterfill and self.moe_a2a_backend != "deepep":
+            raise ValueError(
+                "enable_deepep_waterfill requires moe_a2a_backend='deepep'. "
+                f"Current moe_a2a_backend='{self.moe_a2a_backend}'."
             )
 
         if self.moe_a2a_backend == "mooncake":
@@ -4950,6 +4967,16 @@ class ServerArgs:
             "(e.g., --mooncake-ib-device mlx5_0,mlx5_1). "
             "Default is None, which triggers automatic device detection when Mooncake Backend is enabled.",
         )
+        parser.add_argument(
+            "--enable-deepep-waterfill",
+            action="store_true",
+            default=ServerArgs.enable_deepep_waterfill,
+            help="Enable waterfill load balancing for shared expert using DeepEP dispatch. "
+            "This treats shared expert as the 9th expert and dispatches it through DeepEP "
+            "based on routed expert load for better load balancing. "
+            "Note: enabling DeepEP Waterfill also fuses shared expert into the MoE "
+            "dispatch/compute/combine path.",
+        )
 
         # Mamba Cache
         parser.add_argument(
@@ -5500,7 +5527,12 @@ class ServerArgs:
         parser.add_argument(
             "--disable-shared-experts-fusion",
             action="store_true",
-            help="Disable shared experts fusion optimization for deepseek v3/r1.",
+            help=(
+                "Disable the built-in shared experts fusion optimization for DeepSeek V3/R1. "
+                "Note: DeepEP Waterfill (--enable-deepep-waterfill) still routes shared expert "
+                "through DeepEP as an extra MoE slot, so shared expert is not separated from the "
+                "MoE path when Waterfill is enabled."
+            ),
         )
         parser.add_argument(
             "--disable-chunked-prefix-cache",
