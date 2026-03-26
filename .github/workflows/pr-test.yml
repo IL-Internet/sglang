@@ -694,7 +694,7 @@ jobs:
       - name: Install dependencies
         timeout-minutes: 20
         run: |
-          source /etc/profile.d/sglang-ci.sh
+          [ -f /etc/profile.d/sglang-ci.sh ] && source /etc/profile.d/sglang-ci.sh || true
           CUSTOM_BUILD_SGL_KERNEL=${{needs.check-changes.outputs.sgl_kernel}} bash scripts/ci/cuda/ci_install_dependency.sh
           git clone https://github.com/merrymercy/human-eval.git
           cd human-eval
@@ -705,7 +705,7 @@ jobs:
         env:
           CONTINUE_ON_ERROR_FLAG: ${{ needs.check-changes.outputs.continue_on_error == 'true' && '--continue-on-error' || '' }}
         run: |
-          source /etc/profile.d/sglang-ci.sh
+          [ -f /etc/profile.d/sglang-ci.sh ] && source /etc/profile.d/sglang-ci.sh || true
           cd test/
           python3 run_suite.py --hw cuda --suite stage-b-test-1-gpu-small --auto-partition-id ${{ matrix.partition }} --auto-partition-size 8 $CONTINUE_ON_ERROR_FLAG
 
