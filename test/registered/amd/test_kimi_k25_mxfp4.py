@@ -44,7 +44,7 @@ class TestKimiK25MXFP4(CustomTestCase):
         # TP=4 required: 64 attn heads / 4 = 16 heads per GPU (aiter MLA needs % 16 == 0)
         other_args = [
             "--tp",
-            "4",
+            "8",
             "--attention-backend",
             "aiter",
             "--kv-cache-dtype",
