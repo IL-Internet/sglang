@@ -28,6 +28,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
@@ -279,6 +280,7 @@ class DecodePreallocQueue:
         self._ensure_last_attempt_time: Dict[str, float] = {}
         self._ensure_retry_interval: float = 1.0  # seconds
         self.kv_manager = self._init_kv_manager()
+        self.transfer_queue._init_staging_handler()
 
         if self.scheduler.tp_worker.is_hybrid_swa:
             # FIXME: current SWA allocation allocate full kv cache size in prefill
@@ -354,6 +356,24 @@ class DecodePreallocQueue:
             self.scheduler.server_args,
             self.is_mla_backend,
         )
+        # Staging buffer setup (only when heterogeneous TP staging is enabled)
+        if getattr(kv_manager, "enable_staging", False) and not self.is_mla_backend:
+            kv_pool_for_heads = self.token_to_kv_pool
+            if hasattr(kv_pool_for_heads, "full_kv_pool"):
+                kv_pool_for_heads = kv_pool_for_heads.full_kv_pool
+            per_rank_kv_heads = getattr(kv_pool_for_heads, "head_num", 0)
+            if per_rank_kv_heads > 0:
+                kv_args.kv_head_num = per_rank_kv_heads
+                kv_args.total_kv_head_num = per_rank_kv_heads * attn_tp_size
+            if hasattr(kv_manager, "set_kv_buffer_tensors"):
+                kv_pool = kv_pool_for_heads
+                if hasattr(kv_pool, "k_buffer") and hasattr(kv_pool, "v_buffer"):
+                    kv_manager.set_kv_buffer_tensors(
+                        kv_pool.k_buffer, kv_pool.v_buffer, kv_pool.page_size
+                    )
+            kv_manager.prefill_attn_tp_size = 0
+            kv_manager.prefill_chunked_prefill_size = 0
+            self.scheduler._decode_kv_manager = kv_manager
         return kv_manager
 
     def add(self, req: Req, is_retracted: bool = False) -> None:
@@ -571,6 +591,26 @@ class DecodePreallocQueue:
         # Pass 2: resolve dp rank for addrs whose info is available
         resolved = []
         for bootstrap_addr, reqs in ready_addrs.items():
+            if getattr(self.kv_manager, "prefill_attn_tp_size", None) == 0:
+                prefill_info = self.kv_manager.prefill_info_table.get(bootstrap_addr)
+                if prefill_info is not None:
+                    self.kv_manager.prefill_attn_tp_size = prefill_info.attn_tp_size
+                    server_args = self.scheduler.server_args
+                    decode_dp = self.dp_size or 1
+                    decode_cps = server_args.chunked_prefill_size
+                    if (
+                        getattr(server_args, "enable_dp_attention", False)
+                        and decode_dp > 1
+                    ):
+                        original_cps = decode_cps * decode_dp
+                    else:
+                        original_cps = decode_cps
+                    prefill_dp = prefill_info.dp_size or 1
+                    self.kv_manager.prefill_chunked_prefill_size = (
+                        original_cps // prefill_dp
+                    )
+                    self.transfer_queue._init_staging_handler()
+
             need_query: List[Req] = []
             for req in reqs:
                 prefill_dp_rank = self._resolve_prefill_dp_rank(req)
@@ -726,6 +766,10 @@ class DecodePreallocQueue:
             decode_req.kv_receiver.init(
                 page_indices, decode_req.metadata_buffer_index, state_indices
             )
+            if self.transfer_queue.staging_handler is not None:
+                self.transfer_queue.staging_handler.register_decode_req(
+                    decode_req.req.bootstrap_room, decode_req
+                )
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
@@ -852,12 +896,16 @@ class DecodeTransferQueue:
         self.scheduler = scheduler
         self.tree_cache = tree_cache
         self.spec_algorithm = scheduler.spec_algorithm
+        self.staging_handler = None
 
     def add(self, decode_req: DecodeRequest) -> None:
         self.queue.append(decode_req)
 
     def extend(self, decode_reqs: List[DecodeRequest]) -> None:
         self.queue.extend(decode_reqs)
+        if self.staging_handler is not None:
+            for dr in decode_reqs:
+                self.staging_handler.register_decode_req(dr.req.bootstrap_room, dr)
 
     def _commit_transfer_to_req(self, decode_req: DecodeRequest) -> bool:
         """
@@ -940,18 +988,51 @@ class DecodeTransferQueue:
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return True
 
+    def _poll_with_staging(self) -> list:
+        """Staging-aware polling: check scatter events, demote incomplete, all_reduce."""
+        for decode_req in self.queue:
+            if not self.staging_handler.is_done(decode_req):
+                self.staging_handler.advance_scatter(decode_req)
+
+        raw_polls = [int(dr.kv_receiver.poll()) for dr in self.queue]
+        for i, decode_req in enumerate(self.queue):
+            if raw_polls[i] == int(KVPoll.Success):
+                if not self.staging_handler.is_done(decode_req):
+                    raw_polls[i] = int(KVPoll.Transferring)
+        poll_tensor = torch.tensor(raw_polls, dtype=torch.uint8, device="cpu")
+        dist.all_reduce(poll_tensor, op=dist.ReduceOp.MIN, group=self.gloo_group)
+        return poll_tensor.tolist()
+
+    def _init_staging_handler(self):
+        """Create staging handler if heterogeneous TP staging is active."""
+        from sglang.srt.disaggregation.common.staging_handler import (
+            DecodeStagingHandler,
+        )
+
+        self.staging_handler = DecodeStagingHandler.try_create(
+            self.scheduler, self.tp_rank
+        )
+        kv_mgr = getattr(self.scheduler, "_decode_kv_manager", None)
+        if kv_mgr is not None:
+            kv_mgr._staging_handler = self.staging_handler
+
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
         if not self.queue:
             return []
-        polls = poll_and_all_reduce(
-            [decode_req.kv_receiver for decode_req in self.queue], self.gloo_group
-        )
+
+        if self.staging_handler is not None:
+            polls = self._poll_with_staging()
+        else:
+            polls = poll_and_all_reduce(
+                [dr.kv_receiver for dr in self.queue], self.gloo_group
+            )
 
         transferred_reqs = []
         indices_to_remove = set()
         for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
+
             if poll == KVPoll.Failed:
                 error_message = f"Decode transfer failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 try:
@@ -999,6 +1080,10 @@ class DecodeTransferQueue:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
         for i in indices_to_remove:
+            if self.staging_handler is not None:
+                self.staging_handler.unregister_decode_req(
+                    self.queue[i].req.bootstrap_room
+                )
             idx = self.queue[i].metadata_buffer_index
             assert idx != -1
             self.req_to_metadata_buffer_idx_allocator.free(idx)
