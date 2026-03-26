@@ -20,6 +20,10 @@ from sglang.srt.mem_cache.common import (
     get_last_loc,
 )
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+from sglang.srt.sampling.penaltylib import BatchedRepetitionPenalizer
+from sglang.srt.sampling.penaltylib.repetition_penalty import (
+    apply_scaling_penalties,
+)
 from sglang.srt.server_args import get_global_server_args
 from sglang.srt.speculative.eagle_info_v2 import (
     EagleDraftInputV2Mixin,
@@ -293,6 +297,22 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             logits_output.next_token_logits.add_(
                 torch.repeat_interleave(linear_penalty, self.draft_token_num, dim=0)
             )
+
+            # Apply multiplicative penalties (repetition) directly on logits
+            rep_cls = BatchedRepetitionPenalizer
+            if rep_cls in sampling_info.penalizer_orchestrator.penalizers:
+                rep_pen = sampling_info.penalizer_orchestrator.penalizers[rep_cls]
+                if rep_pen._is_prepared:
+                    # Expand per-request penalties to match draft_token_num layout
+                    expanded_penalties = torch.repeat_interleave(
+                        rep_pen.cumulated_repetition_penalties,
+                        self.draft_token_num,
+                        dim=0,
+                    )
+                    apply_scaling_penalties(
+                        logits_output.next_token_logits,
+                        expanded_penalties,
+                    )
 
         # Apply grammar mask
         if vocab_mask is not None:
