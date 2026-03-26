@@ -74,7 +74,7 @@ class ZImagePipelineConfig(ImagePipelineConfig):
         return tokenizer(
             rendered_prompts,
             padding="max_length",
-            max_length=512,  # TODO (yhyang201): set max length according to config
+            max_length=effective_max_length,
             truncation=True,
             return_tensors="pt",
         )
