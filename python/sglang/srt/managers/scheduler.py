@@ -2734,7 +2734,7 @@ class Scheduler(
             )
 
     def flush_cache_wrapped(self, recv_req: FlushCacheReqInput):
-        success = self.flush_cache()
+        success = self.flush_cache(empty_cache=recv_req.empty_cache)
         return FlushCacheReqOutput(success=success)
 
     def clear_hicache_storage_wrapped(self, recv_req: ClearHiCacheReqInput):
@@ -2919,7 +2919,7 @@ class Scheduler(
             message=msg,
         )
 
-    def flush_cache(self):
+    def flush_cache(self, empty_cache: bool = True):
         """Flush the memory pool and cache."""
         if self.is_fully_idle():
             self.cur_batch = None
@@ -2933,8 +2933,8 @@ class Scheduler(
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
 
-            # TODO: allow optional empty cache
-            torch.cuda.empty_cache()
+            if empty_cache:
+                torch.cuda.empty_cache()
             logger.info("Cache flushed successfully!")
             success = True
         else:
