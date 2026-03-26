@@ -111,13 +111,19 @@ class LlamaModel(nn.Module):
         super().__init__()
         self.config = config
 
-        rope_scaling = config.rope_parameters
+        # Keep both names for compatibility with model code paths that read either.
+        rope_scaling = getattr(config, "rope_parameters", None) or getattr(
+            config, "rope_scaling", None
+        )
         self.is_mrope_enabled = (
             rope_scaling is not None and "mrope_section" in rope_scaling
         )
         # fix rope_scaling for qwen2.5-vl
         if self.is_mrope_enabled:
-            config.rope_parameters["rope_type"] = "default"
+            if hasattr(config, "rope_parameters"):
+                config.rope_parameters["rope_type"] = "default"
+            else:
+                config.rope_scaling["rope_type"] = "default"
 
         self.vocab_size = config.vocab_size
         self.embed_tokens = VocabParallelEmbedding(
