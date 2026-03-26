@@ -12,7 +12,7 @@ from sglang.test.test_utils import (
 )
 
 TEST_MODEL_MATRIX = {
-    "/root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-V2-Lite",
+    "/root/.cache/modelscope/hub/models/deepseek-ai/DeepSeek-Coder-V2-Lite-Instruct",
 }
 
 
