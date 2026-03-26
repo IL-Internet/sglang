@@ -637,26 +637,9 @@ class LayerCommunicator:
         residual: torch.Tensor,
         forward_batch: ForwardBatch,
         cache=None,
-        quant_format: str = "",
     ):
         if cache is not None:
             self._context.cache = cache
-
-        if (
-            _use_aiter
-            and (quant_format == "fp8_per_token")
-            and hidden_states.shape[0] != 0
-        ):
-            if (
-                hasattr(hidden_states, "_sglang_needs_allreduce_fusion")
-                and hidden_states._sglang_needs_allreduce_fusion
-            ):
-                hidden_states = tensor_model_parallel_all_reduce(hidden_states)
-            return _fused_add_rmsnorm_fp8_per_token_quant(
-                hidden_states, residual,
-                self.post_attention_layernorm.weight.data,
-                self.post_attention_layernorm.variance_epsilon,
-            )
 
         return self._communicate_with_all_reduce_and_layer_norm_fn(
             hidden_states=hidden_states,

@@ -153,9 +153,8 @@ class Glm4MoeMLP(nn.Module):
         should_allreduce_fusion: bool = False,
         use_reduce_scatter: bool = False,
     ):
-        x_shape = x[0].shape if isinstance(x, tuple) else x.shape
-        if (self.tp_size == 1) and x_shape[0] == 0:
-            return x[0] if isinstance(x, tuple) else x
+        if (self.tp_size == 1) and x.shape[0] == 0:
+            return x
 
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
@@ -773,9 +772,7 @@ class Glm4MoeDecoderLayer(nn.Module):
         # Detect if QKV/MLP uses aiter FP8 per-token quant so we can fuse
         # RMSNorm + FP8 quant into a single kernel
         self.attn_quant_format = ""
-        self.mlp_quant_format = ""
         self._detect_attn_quant_format()
-        self._detect_mlp_quant_format()
 
     def _detect_fp8_per_token_quant(self, linear_layer, label: str) -> str:
         """Check if a linear layer uses aiter FP8 per-token quantization."""
@@ -816,17 +813,6 @@ class Glm4MoeDecoderLayer(nn.Module):
             self.self_attn.qkv_proj, "attn"
         )
 
-    def _detect_mlp_quant_format(self):
-        """Only for dense MLP layers (not MoE), since MoE gate/experts need bf16."""
-        if self.is_layer_sparse:
-            return
-        mlp_linear = getattr(self.mlp, "gate_up_proj", None)
-        if mlp_linear is None:
-            return
-        self.mlp_quant_format = self._detect_fp8_per_token_quant(
-            mlp_linear, "mlp"
-        )
-
     def _is_layer_sparse(self, layer_id: int, is_nextn: bool) -> bool:
         return is_nextn or (
             self.config.n_routed_experts is not None
@@ -853,8 +839,7 @@ class Glm4MoeDecoderLayer(nn.Module):
         )
 
         hidden_states, residual = self.layer_communicator.prepare_mlp(
-            hidden_states, residual, forward_batch,
-            quant_format=self.mlp_quant_format,
+            hidden_states, residual, forward_batch
         )
 
         should_allreduce_fusion = (
