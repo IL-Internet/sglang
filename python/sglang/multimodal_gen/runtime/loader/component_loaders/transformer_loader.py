@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 import torch
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.quantization import get_quantization_config
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
     _patch_nunchaku_scales,
@@ -84,7 +85,12 @@ class TransformerLoader(ComponentLoader):
         safetensors_list: list[str],
         component_model_path: str,
     ) -> Optional[QuantizationConfig]:
-        # priority: model config.json → safetensors metadata → quantization config (nvfp4, nunchaku, ...)
+        # priority: CLI flag → model config.json → safetensors metadata → quantization config (nvfp4, nunchaku, ...)
+
+        if server_args.quantization:
+            quant_cls = get_quantization_config(server_args.quantization)
+            return quant_cls()
+
         quant_config = get_quant_config(hf_config, component_model_path)
         if quant_config is None and server_args.transformer_weights_path:
             # try to read quantization_config from the safetensors metadata header
