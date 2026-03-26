@@ -278,7 +278,7 @@ class Glm4MoeAttention(nn.Module):
         # hidden_states can be a (fp8_tensor, scale) tuple from fused RMSNorm+Quant
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if hs.shape[0] == 0:
-            return hs, forward_batch, None
+            return hidden_states, forward_batch, None
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.use_qk_norm:

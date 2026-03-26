@@ -95,6 +95,49 @@ elif _is_npu:
     from sglang.srt.hardware_backend.npu.cmo import prepare_weight_cache
 
 
+def _fused_add_rmsnorm_fp8_per_token_quant(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+):
+    """Fused residual-add + RMSNorm + FP8 per-token quantization.
+
+    Returns:
+        (out_fp8, scale): tuple of quantized output and per-token scale
+        residual_out: updated residual after addition
+    """
+    M, N = hidden_states.shape
+    out_fp8 = torch.empty((M, N), dtype=_aiter_fp8_dtype, device=hidden_states.device)
+    residual_out = torch.empty_like(hidden_states)
+    scale = torch.empty(M, dtype=torch.float32, device=hidden_states.device)
+    _aiter_add_rmsnorm_quant(
+        out_fp8, hidden_states, residual, residual_out, scale,
+        weight, epsilon, 0,  # group_size=0 → per-token
+    )
+    return (out_fp8, scale.unsqueeze(1)), residual_out
+
+
+def _fused_rmsnorm_fp8_per_token_quant(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+):
+    """Fused RMSNorm + FP8 per-token quantization (no residual).
+
+    Returns:
+        (out_fp8, scale): tuple of quantized output and per-token scale
+    """
+    M, N = hidden_states.shape
+    out_fp8 = torch.empty((M, N), dtype=_aiter_fp8_dtype, device=hidden_states.device)
+    scale = torch.empty(M, dtype=torch.float32, device=hidden_states.device)
+    _aiter_rmsnorm_quant(
+        out_fp8, hidden_states, scale, weight, epsilon,
+        0,  # group_size=0 → per-token
+    )
+    return (out_fp8, scale.unsqueeze(1))
+
+
 # TODO: According to the discussion in https://github.com/flashinfer-ai/flashinfer/issues/1223#issuecomment-3047256465
 # We set the max token num to 128 for allreduce fusion with min-latency case(use_oneshot=True).
 FUSE_ALLREDUCE_MAX_BATCH_SIZE = 2048
@@ -504,26 +547,12 @@ class LayerCommunicator:
                             output_unquantized_inp1=False,
                         )
 
-                    elif _use_aiter and ("fp8_per_token" in quant_format):
-                        # Fused RMSNorm + FP8 per-token quant (no residual)
-                        M, N = hidden_states.shape
-                        out_fp8 = torch.empty(
-                            (M, N),
-                            dtype=_aiter_fp8_dtype,
-                            device=hidden_states.device,
-                        )
-                        scale = torch.empty(
-                            M, dtype=torch.float32, device=hidden_states.device
-                        )
-                        _aiter_rmsnorm_quant(
-                            out_fp8,
+                    elif _use_aiter and (quant_format == "fp8_per_token"):
+                        hidden_states = _fused_rmsnorm_fp8_per_token_quant(
                             hidden_states,
-                            scale,
                             self.input_layernorm.weight.data,
                             self.input_layernorm.variance_epsilon,
-                            0,  # group_size=0 → per-token
                         )
-                        hidden_states = (out_fp8, scale.unsqueeze(1))
 
                     else:
                         hidden_states = self.input_layernorm(hidden_states)
@@ -556,32 +585,14 @@ class LayerCommunicator:
                             res1=residual,
                             output_unquantized_inp1=False,
                         )
-                    elif _use_aiter and ("fp8_per_token" in quant_format):
-                        # Fused RMSNorm + FP8 per-token quant (with residual add)
+                    elif _use_aiter and (quant_format == "fp8_per_token"):
                         if post_residual_addition is not None:
                             residual = residual + post_residual_addition
-                        M, N = hidden_states.shape
-                        out_fp8 = torch.empty(
-                            (M, N),
-                            dtype=_aiter_fp8_dtype,
-                            device=hidden_states.device,
-                        )
-                        residual_out = torch.empty_like(hidden_states)
-                        scale = torch.empty(
-                            M, dtype=torch.float32, device=hidden_states.device
-                        )
-                        _aiter_add_rmsnorm_quant(
-                            out_fp8,
-                            hidden_states,
-                            residual,
-                            residual_out,
-                            scale,
+                        hidden_states, residual = _fused_add_rmsnorm_fp8_per_token_quant(
+                            hidden_states, residual,
                             self.input_layernorm.weight.data,
                             self.input_layernorm.variance_epsilon,
-                            0,  # group_size=0 → per-token
                         )
-                        hidden_states = (out_fp8, scale.unsqueeze(1))
-                        residual = residual_out
                     else:
                         hidden_states, residual = self.input_layernorm(
                             hidden_states,
@@ -633,36 +644,19 @@ class LayerCommunicator:
 
         if (
             _use_aiter
-            and ("fp8_per_token" in quant_format)
+            and (quant_format == "fp8_per_token")
             and hidden_states.shape[0] != 0
         ):
-            # Fused all-reduce (if needed) then fused RMSNorm + FP8 per-token quant
             if (
                 hasattr(hidden_states, "_sglang_needs_allreduce_fusion")
                 and hidden_states._sglang_needs_allreduce_fusion
             ):
-                hidden_states = tensor_model_parallel_all_reduce(
-                    hidden_states
-                )
-            M, N = hidden_states.shape
-            out_fp8 = torch.empty(
-                (M, N), dtype=_aiter_fp8_dtype, device=hidden_states.device
-            )
-            residual_out = torch.empty_like(hidden_states)
-            scale = torch.empty(
-                M, dtype=torch.float32, device=hidden_states.device
-            )
-            _aiter_add_rmsnorm_quant(
-                out_fp8,
-                hidden_states,
-                residual,
-                residual_out,
-                scale,
+                hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+            return _fused_add_rmsnorm_fp8_per_token_quant(
+                hidden_states, residual,
                 self.post_attention_layernorm.weight.data,
                 self.post_attention_layernorm.variance_epsilon,
-                0,  # group_size=0 → per-token
             )
-            return (out_fp8, scale.unsqueeze(1)), residual_out
 
         return self._communicate_with_all_reduce_and_layer_norm_fn(
             hidden_states=hidden_states,
