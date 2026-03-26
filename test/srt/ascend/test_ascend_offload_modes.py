@@ -67,7 +67,7 @@ class TestAscendOffloadModes(CustomTestCase):
                     response = requests.post(
                         f"{DEFAULT_URL_FOR_TEST}/generate",
                         json={
-                            "text": "The captital of France is",
+                            "text": "Where is the capital of France?",
                             "sampling_params": {
                                 "temperature": 0,
                                 "max_new_tokens": 32,
