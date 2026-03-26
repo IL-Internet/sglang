@@ -175,6 +175,9 @@ class ServerArgs:
 
     # Compilation
     enable_torch_compile: bool = False
+    # CUDA graph capture
+    enable_cuda_graph: bool = False
+    cuda_graph_txt_lengths: list[int] | None = None
 
     # warmup
     warmup: bool = False
@@ -251,6 +254,7 @@ class ServerArgs:
         self._adjust_offload()
         self._adjust_path()
         self._adjust_quant_config()
+        self._adjust_cuda_graph_capture()
         self._adjust_warmup()
         self._adjust_network_ports()
         # adjust parallelism before attention backend
@@ -266,6 +270,7 @@ class ServerArgs:
         self._validate_offload()
         self._validate_parallelism()
         self._validate_cfg_parallel()
+        self._validate_cuda_graph_compile_mode()
 
     def _adjust_save_paths(self):
         """Normalize empty-string save paths to None (disabled)."""
@@ -295,6 +300,31 @@ class ServerArgs:
                 rank=self.nunchaku_config.quantization_rank,
                 act_unsigned=self.nunchaku_config.quantization_act_unsigned,
                 transformer_weights_path=self.nunchaku_config.transformer_weights_path,
+            )
+
+    def _adjust_cuda_graph_capture(self):
+        if self.cuda_graph_txt_lengths is None:
+            return
+
+        if isinstance(self.cuda_graph_txt_lengths, str):
+            self.cuda_graph_txt_lengths = [
+                int(length.strip())
+                for length in self.cuda_graph_txt_lengths.split(",")
+                if length.strip()
+            ]
+
+        self.cuda_graph_txt_lengths = sorted(
+            {int(length) for length in self.cuda_graph_txt_lengths}
+        )
+        if any(length <= 0 for length in self.cuda_graph_txt_lengths):
+            raise ValueError(
+                "cuda_graph_txt_lengths must contain only positive integers"
+            )
+
+    def _validate_cuda_graph_compile_mode(self):
+        if self.enable_torch_compile and self.enable_cuda_graph:
+            raise ValueError(
+                "--enable-torch-compile and --enable-cuda-graph are mutually exclusive for diffusion runtime"
             )
 
     def adjust_pipeline_config(self):
@@ -772,6 +802,22 @@ class ServerArgs:
             type=int,
             default=ServerArgs.scheduler_port,
             help="Port for the scheduler server.",
+        )
+        parser.add_argument(
+            "--enable-cuda-graph",
+            action=StoreBoolean,
+            default=ServerArgs.enable_cuda_graph,
+            help="Enable CUDA graph capture for the model.",
+        )
+        parser.add_argument(
+            "--cuda-graph-txt-lengths",
+            type=str,
+            default=ServerArgs.cuda_graph_txt_lengths,
+            help=(
+                "Optional comma-separated padded text lengths used for CUDA graph capture, "
+                "for example '64,128,256'. Requests larger than the largest configured "
+                "length will fall back to eager execution for the text graph path."
+            ),
         )
         parser.add_argument(
             "--host",
