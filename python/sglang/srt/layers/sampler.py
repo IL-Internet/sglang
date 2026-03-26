@@ -27,6 +27,12 @@ if is_cuda():
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
+
+_use_fused_sampling = False
+if is_cuda():
+    from sglang.srt.layers.fused_sampling import fused_temperature_softmax_inplace
+
+    _use_fused_sampling = True
 if is_npu():
     import torch_npu
 
@@ -152,10 +158,13 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
-                logits.div_(sampling_info.temperatures)
-
-                # In-place op to save memory
-                logits[:] = torch.softmax(logits, dim=-1)
+                if _use_fused_sampling:
+                    fused_temperature_softmax_inplace(
+                        logits, sampling_info.temperatures
+                    )
+                else:
+                    logits.div_(sampling_info.temperatures)
+                    logits[:] = torch.softmax(logits, dim=-1)
                 probs = logits
 
                 batch_next_token_ids = self._sample_from_probs(
